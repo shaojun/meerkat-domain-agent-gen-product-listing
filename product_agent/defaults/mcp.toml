@@ -1,0 +1,4 @@
+# [servers.knowledge]
+# url = "https://mcp.example.com/mcp"
+# include_tools = ["search"]
+# headers_env = { Authorization = "PRODUCT_AGENT_MCP_KNOWLEDGE_AUTH" }

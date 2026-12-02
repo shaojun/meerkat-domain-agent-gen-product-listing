@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>企业产品内容助手</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main id="login-view" class="login-view" hidden>
+    <form id="login-form" class="login-card">
+      <span class="brand-mark" aria-hidden="true">文</span>
+      <h1>企业产品内容助手</h1>
+      <label>账号<input name="username" autocomplete="username" required></label>
+      <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">登录</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </main>
+
+  <div id="shell" class="shell" hidden>
+    <aside class="rail">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">文</span><span>企业产品内容助手</span></a>
+      <button class="new-session" id="new-session"><span aria-hidden="true">＋</span> 新会话</button>
+      <div class="rail-title">会话</div>
+      <nav id="session-list" aria-label="会话列表"></nav>
+      <footer class="rail-footer">
+        <a href="/admin" id="admin-link" hidden>管理配置</a>
+        <div class="account"><span id="account-name"></span><button id="logout">退出</button></div>
+      </footer>
+    </aside>
+    <main id="workspace" class="workspace" hidden>
+      <header class="workspace-header">
+        <div><h1 id="session-title">新会话</h1><span id="session-kind" class="kind" hidden></span></div>
+        <div id="session-actions" class="row" hidden>
+          <button id="rename-session">重命名</button><button id="archive-session">归档</button>
+        </div>
+      </header>
+      <div id="notice" class="notice" role="alert" hidden></div>
+      <div class="desk">
+        <section class="thread" aria-label="对话">
+          <div id="conversation" class="conversation" tabindex="0">
+            <div class="empty" id="empty-chat">
+              <div class="empty-mark" aria-hidden="true">文</div>
+              <h2>上传产品定义资料</h2>
+              <p>从规格表、产品手册或扫描件开始，生成产品详情页或运营与客服培训资料。</p>
+              <button id="empty-upload" class="primary">上传资料</button>
+            </div>
+            <div id="messages" aria-live="polite"></div>
+          </div>
+          <div class="composer">
+            <div id="run-status" class="run-status" role="status" hidden></div>
+            <div id="choices" class="row choices" hidden>
+              <button data-kind="detail">产品详情页</button><button data-kind="training">培训资料</button>
+            </div>
+            <div id="run-options" class="row choices" hidden>
+              <button id="accept-partial">用已解析资料继续</button><button id="retry">重试任务</button>
+            </div>
+            <form id="chat-form">
+              <label for="chat-text" class="sr-only">消息</label>
+              <textarea id="chat-text" maxlength="20000" rows="2" placeholder="输入生成要求或补充信息…"></textarea>
+              <div class="composer-actions">
+                <input type="file" id="uploads" multiple accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.md,.csv,.png,.jpg,.jpeg" class="sr-only" tabindex="-1">
+                <button type="button" id="upload" class="attach">＋ 添加资料</button>
+                <button class="primary" id="send" type="submit">发送</button>
+              </div>
+            </form>
+          </div>
+        </section>
+        <aside class="files" aria-label="资料与成品">
+          <section><h2>源资料</h2><div id="source-list" class="items"></div></section>
+          <section><h2>成品文件</h2><div id="output-list" class="items"></div></section>
+        </aside>
+      </div>
+    </main>
+    <main id="admin-view" class="admin-view" hidden>
+      <header class="workspace-header"><h1>管理配置</h1><a href="/">返回工作台</a></header>
+      <div id="admin-content">
+        <div id="admin-notice" class="notice" role="status" hidden></div>
+        <div id="restart-notice" class="restart" role="status" hidden>配置已保存。请手动重启应用以生效。</div>
+        <div id="admin-tabs" class="tabs" role="navigation" aria-label="配置类别">
+          <button data-panel="skills">技能</button>
+          <button data-panel="mcp">MCP</button>
+          <button data-panel="instructions">Agent 指令</button>
+          <button data-panel="model">模型</button>
+          <button data-panel="users">员工账号</button>
+        </div>
+
+        <section class="admin-card" id="panel-skills">
+          <div class="card-header"><h2>技能</h2><button id="new-skill" class="primary">新增技能</button></div>
+          <div id="skill-list" class="skill-list"></div>
+          <form id="skill-form" class="editor" hidden>
+            <label>技能名称<input id="skill-name" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64" required placeholder="customer-faq"></label>
+            <label>SKILL.md<textarea id="skill-text" rows="12" spellcheck="false" required></textarea></label>
+            <p id="skill-files" class="muted"></p>
+            <button class="primary" type="submit">保存技能</button>
+          </form>
+          <form id="skill-zip-form" class="editor zip-form">
+            <h3>安装或替换技能包</h3>
+            <label>技能包名称<input id="zip-name" pattern="[a-z0-9]+(-[a-z0-9]+)*" required></label>
+            <label>ZIP 文件<input id="zip-file" type="file" accept=".zip" required></label>
+            <button type="submit">上传技能包</button>
+          </form>
+        </section>
+
+        <section class="admin-card" id="panel-mcp" hidden>
+          <h2>MCP 服务</h2>
+          <p class="muted">在 TOML 中添加或修改 Streamable HTTP 服务及允许使用的工具。凭据填写宿主环境变量名。</p>
+          <div id="mcp-status" class="muted" hidden></div>
+          <form id="mcp-form" class="editor">
+            <label>MCP TOML<textarea id="mcp-text" rows="14" spellcheck="false"></textarea></label>
+            <button class="primary" type="submit">保存 MCP</button>
+          </form>
+        </section>
+
+        <section class="admin-card" id="panel-instructions" hidden>
+          <h2>Agent 指令</h2>
+          <form id="instructions-form" class="editor">
+            <label>instructions.md<textarea id="instructions-text" rows="15" required></textarea></label>
+            <button class="primary" type="submit">保存指令</button>
+          </form>
+        </section>
+
+        <section class="admin-card" id="panel-model" hidden>
+          <h2>主模型</h2>
+          <form id="model-form" class="editor">
+            <label>模型 ID<input id="model-id" placeholder="openai:deepseek-flash" required></label>
+            <label>Base URL<input id="model-url" type="url"></label>
+            <label>API Key<input id="model-key" type="password" autocomplete="new-password" required></label>
+            <p id="key-status" class="muted"></p>
+            <button class="primary" type="submit">保存模型</button>
+          </form>
+        </section>
+
+        <section class="admin-card" id="panel-users" hidden>
+          <h2>员工账号</h2>
+          <div id="user-list"></div>
+          <form id="user-form" class="editor">
+            <h3>创建账号</h3>
+            <label>员工账号<input id="new-username" pattern="[a-zA-Z0-9_.\-]+" maxlength="64" required></label>
+            <label>初始密码<input id="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+            <button class="primary" type="submit">创建账号</button>
+          </form>
+        </section>
+      </div>
+    </main>
+  </div>
+  <dialog id="dialog">
+    <form method="dialog" id="dialog-form">
+      <h2 id="dialog-title"></h2>
+      <label id="dialog-label">新名称<input id="dialog-input" required></label>
+      <div class="row"><button type="button" id="dialog-cancel">取消</button><button class="primary">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="preview-dialog">
+    <header class="card-header"><h2 id="preview-title">产品详情页预览</h2><button id="close-preview">关闭</button></header>
+    <iframe id="preview-frame" title="产品详情页预览" sandbox></iframe>
+  </dialog>
+</body>
+</html>
