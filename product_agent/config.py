@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     api_port: int = 8780
     public_url: str | None = None
     secure_cookie: bool = False
+    customizations_token: SecretStr | None = Field(default=None, min_length=32)
+    restart_unit: str | None = Field(
+        default=None, max_length=255, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.service$"
+    )
     sandbox_image: str = "product-agent-sandbox:local"
     sandbox_prefix: str = Field(default="product-agent", pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
     sandbox_idle_seconds: int = Field(default=600, ge=1)
@@ -82,15 +86,13 @@ class Settings(BaseSettings):
 
 
 class ModelConfig(BaseModel):
-    model: str = Field(pattern=r"^(openai|anthropic):[^\s:]+$", max_length=128)
+    model: str = Field(pattern=r"^(openai|anthropic):[^\s:]+$", max_length=256)
     base_url: str | None = Field(default=None, max_length=512)
-    api_key: SecretStr = Field(min_length=1, max_length=2048)
+    api_key: SecretStr = Field(min_length=1, max_length=4096)
 
-    @model_validator(mode="after")
-    def default_deepseek_endpoint(self):
-        if self.model == DEEPSEEK_MODEL and self.base_url is None:
-            self.base_url = DEEPSEEK_ENDPOINT
-        return self
+    @property
+    def effective_base_url(self) -> str | None:
+        return self.base_url or (DEEPSEEK_ENDPOINT if self.model == DEEPSEEK_MODEL else None)
 
     @field_validator("base_url", mode="before")
     @classmethod
@@ -108,6 +110,18 @@ class ModelConfig(BaseModel):
         ):
             raise ValueError("Base URL 必须为不含凭据、查询或片段的 HTTP(S) URL")
         return value.rstrip("/")
+
+
+class ModelUpdate(ModelConfig):
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_key(cls, value: SecretStr) -> SecretStr:
+        key = value.get_secret_value()
+        if not key.isascii() or not key.isprintable() or " " in key or "${" in key:
+            raise ValueError("API key must be a single token")
+        return value
 
 
 class MCPServer(BaseModel):
@@ -148,7 +162,7 @@ def parse_mcp(text: str) -> dict[str, MCPServer]:
             not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name)
             or not isinstance(fields, dict)
             or fields.keys() - {"url", "include_tools", "headers_env", "transport"}
-            or fields.get("transport", "streamable_http") != "streamable_http"
+            or fields.get("transport", "streamable_http") not in ("http", "streamable_http")
         ):
             raise ValueError("MCP 服务名称、字段或传输类型无效")
         servers[name] = MCPServer.model_validate(fields)

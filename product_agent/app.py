@@ -2,21 +2,26 @@
 
 import asyncio
 import contextlib
+import hmac
 import io
 import logging
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from time import monotonic
 from typing import Literal
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import a2a
 from .config import (
@@ -24,6 +29,7 @@ from .config import (
     DEEPSEEK_MODEL,
     Assets,
     ModelConfig,
+    ModelUpdate,
     Settings,
     atomic_write,
     parse_mcp,
@@ -38,6 +44,7 @@ from .storage import MAX_FILES, MAX_UPLOAD, Problem, Storage, token_hash
 LOGGER = logging.getLogger(__name__)
 ROOT = Path(__file__).parent
 COOKIE = "product_agent_session"
+MANAGEMENT_BEARER = HTTPBearer(auto_error=False)
 WEB_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -72,7 +79,33 @@ class Turn(BaseModel):
 
 
 class Text(BaseModel):
-    text: str = Field(max_length=250000)
+    text: str = Field(max_length=1_048_576)
+
+
+class CustomizationText(Text):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CustomizationStatus(BaseModel):
+    restart_required: bool
+
+
+class CustomizationSkill(BaseModel):
+    name: str
+    description: str
+    editable: bool
+
+
+class CustomizationModel(BaseModel):
+    model: str
+    base_url: str | None
+
+
+class CustomizationConfig(CustomizationStatus):
+    prompt: str
+    mcp: str
+    skills: list[CustomizationSkill]
+    model: CustomizationModel
 
 
 def create_app(settings=None, *, runtime_factory=Runtime):
@@ -107,6 +140,9 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                 service = Service(store, runtime)
                 app.state.runtime, app.state.service = runtime, service
                 app.state.active_revision = assets.revision()
+                app.state.customizations_changed = False
+                app.state.instance_id = uuid4().hex
+                app.state.restart_requested_at = None
                 await runtime.start()
                 registry = NacosRegistry(settings, card) if settings.nacos_url else None
                 app.state.registry = registry
@@ -139,10 +175,20 @@ def create_app(settings=None, *, runtime_factory=Runtime):
     card, task_store = a2a.install(app, settings, store)
     assets_lock = asyncio.Lock()
 
+    def uses_console_session(request: Request) -> bool:
+        return "Authorization" not in request.headers and bool(request.cookies.get(COOKIE))
+
     @app.middleware("http")
     async def web_security(request, call_next):
         path = request.url.path
-        if path.startswith("/api/") and not path.startswith("/api/a2a/"):
+        customization_path = any(
+            path == prefix or path.startswith(prefix + "/")
+            for prefix in ("/api/customizations", "/admin/customizations")
+        )
+        console_path = path.startswith("/api/") and not path.startswith("/api/a2a/")
+        if (console_path and not customization_path) or (
+            customization_path and uses_console_session(request)
+        ):
             if request.method not in ("GET", "HEAD", "OPTIONS") and (
                 request.headers.get("X-Product-Console") != "1"
                 or request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
@@ -178,6 +224,31 @@ def create_app(settings=None, *, runtime_factory=Runtime):
         if account["role"] != "admin":
             raise Problem(403, "需要管理员权限")
         return account
+
+    def authorize_customizations(
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Depends(MANAGEMENT_BEARER),
+    ):
+        if uses_console_session(request):
+            admin(user(request))
+            return
+        configured = settings.customizations_token
+        if (
+            configured is None
+            or credentials is None
+            or not hmac.compare_digest(
+                credentials.credentials.encode(), configured.get_secret_value().encode()
+            )
+        ):
+            raise HTTPException(
+                401,
+                "A customization management token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    customizations = APIRouter(
+        tags=["Agent customizations"], dependencies=[Depends(authorize_customizations)]
+    )
 
     def owner(account):
         return "web:" + account["username"]
@@ -388,7 +459,19 @@ def create_app(settings=None, *, runtime_factory=Runtime):
         async with assets_lock:
             return admin_assets()
 
-    def admin_assets():
+    @customizations.get("")
+    async def read_customizations() -> CustomizationConfig:
+        async with assets_lock:
+            config = admin_assets(effective_model=False)
+            return CustomizationConfig(
+                prompt=config["instructions"],
+                mcp=config["mcp"],
+                skills=[CustomizationSkill(**skill, editable=True) for skill in config["skills"]],
+                model=CustomizationModel(**config["model"]),
+                restart_required=config["restart_required"],
+            )
+
+    def admin_assets(*, effective_model=True):
         model = assets.model()
         names = []
         for path in sorted(assets.skills.iterdir()):
@@ -405,43 +488,114 @@ def create_app(settings=None, *, runtime_factory=Runtime):
             "skills": names,
             "model": {
                 "model": model.model if model else settings.model,
-                "base_url": model.base_url
+                "base_url": (model.effective_base_url if effective_model else model.base_url)
                 if model
                 else (
                     settings.model_base_url
-                    or (DEEPSEEK_ENDPOINT if settings.model == DEEPSEEK_MODEL else None)
+                    or (
+                        DEEPSEEK_ENDPOINT
+                        if effective_model and settings.model == DEEPSEEK_MODEL
+                        else None
+                    )
                 ),
                 "key_set": model is not None,
             },
             "mcp_unavailable": app.state.runtime.mcp_failures,
-            "restart_required": assets.revision() != app.state.active_revision,
+            "restart_required": (
+                app.state.customizations_changed or assets.revision() != app.state.active_revision
+            ),
+            "restart_command": (
+                f"systemctl --user restart {settings.restart_unit}"
+                if settings.restart_unit
+                else None
+            ),
         }
+
+    @app.get("/api/admin/restart")
+    def get_restart_status(_=Depends(admin)):
+        return {"instance_id": app.state.instance_id}
+
+    @app.post("/api/admin/restart", status_code=202)
+    async def restart_application(_=Depends(admin)):
+        unit = settings.restart_unit
+        if not unit:
+            raise Problem(503, "当前部署未启用网页重启，请通过部署工具重启应用。")
+        async with assets_lock:
+            requested_at = app.state.restart_requested_at
+            if requested_at is None or monotonic() - requested_at >= 10:
+                try:
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["/usr/bin/systemctl", "--user", "--no-block", "restart", unit],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                except (OSError, subprocess.SubprocessError) as error:
+                    LOGGER.error("Could not restart %s: %s", unit, getattr(error, "stderr", error))
+                    raise Problem(503, "无法提交重启请求，请检查服务状态或使用终端命令。") from None
+                app.state.restart_requested_at = monotonic()
+        return {"instance_id": app.state.instance_id}
 
     @app.put("/api/admin/instructions")
     async def set_instructions(body: Text, _=Depends(admin)):
         if not body.text.strip():
             raise Problem(422, "请输入指令正文")
-        async with assets_lock:
-            atomic_write(assets.instructions, body.text.encode())
+        return await save_prompt(body.text)
+
+    def customization_changed():
+        app.state.customizations_changed = True
         return {"restart_required": True}
 
-    @app.put("/api/admin/mcp")
-    async def set_mcp(body: Text, _=Depends(admin)):
+    @customizations.put("/prompt", response_model=CustomizationStatus)
+    async def set_prompt(body: CustomizationText):
+        return await save_prompt(body.text)
+
+    async def save_prompt(text: str):
+        async with assets_lock:
+            atomic_write(assets.instructions, text.encode())
+        return customization_changed()
+
+    @customizations.delete("/prompt", response_model=CustomizationStatus)
+    async def clear_prompt():
+        return await save_prompt("")
+
+    @app.put("/api/admin/mcp", dependencies=[Depends(admin)])
+    async def set_admin_mcp(body: Text):
+        return await save_mcp(body.text)
+
+    @customizations.put("/mcp", response_model=CustomizationStatus)
+    async def set_mcp(body: CustomizationText):
+        return await save_mcp(body.text)
+
+    async def save_mcp(text: str):
         try:
-            parse_mcp(body.text)
+            parse_mcp(text)
         except ValueError:
             raise Problem(
                 422, "MCP TOML 无效，请检查服务 URL、传输类型、工具名单和环境变量"
             ) from None
         async with assets_lock:
-            atomic_write(assets.mcp, body.text.encode())
-        return {"restart_required": True}
+            atomic_write(assets.mcp, text.encode())
+        return customization_changed()
 
-    @app.put("/api/admin/model")
-    async def set_model(body: ModelConfig, _=Depends(admin)):
+    @customizations.delete("/mcp", response_model=CustomizationStatus)
+    async def clear_mcp():
+        return await save_mcp("")
+
+    @app.put("/api/admin/model", dependencies=[Depends(admin)])
+    async def set_admin_model(body: ModelConfig):
+        return await save_model(body)
+
+    @customizations.put("/model", response_model=CustomizationStatus)
+    async def set_model(body: ModelUpdate):
+        return await save_model(body)
+
+    async def save_model(body: ModelConfig):
         async with assets_lock:
             assets.save_model(body)
-        return {"restart_required": True}
+        return customization_changed()
 
     def skill_path(name):
         if len(name) > 64 or not SKILL_NAME.fullmatch(name):
@@ -481,10 +635,11 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                     tmp.rename(path)
                 else:
                     atomic_write(path / "SKILL.md", body.text.encode())
-        return {"restart_required": True}
+        return customization_changed()
 
-    @app.put("/api/admin/skills/{name}")
-    async def put_skill(name: str, file: UploadFile = File(...), _=Depends(admin)):
+    @app.put("/api/admin/skills/{name}", dependencies=[Depends(admin)])
+    @customizations.put("/skills/{name}", response_model=CustomizationStatus)
+    async def put_skill(name: str, file: UploadFile = File(...)):
         path = skill_path(name)
         raw = await file.read(MAX_SKILL_BYTES + 1)
         if len(raw) > MAX_SKILL_BYTES:
@@ -507,10 +662,11 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                     if backup.exists():
                         backup.rename(path)
                     raise
-        return {"restart_required": True}
+        return customization_changed()
 
-    @app.delete("/api/admin/skills/{name}")
-    async def delete_skill(name: str, _=Depends(admin)):
+    @app.delete("/api/admin/skills/{name}", dependencies=[Depends(admin)])
+    @customizations.delete("/skills/{name}", response_model=CustomizationStatus)
+    async def delete_skill(name: str):
         path = skill_path(name)
         if name in ("product-detail", "staff-training"):
             raise Problem(409, "可以编辑此业务技能")
@@ -518,7 +674,7 @@ def create_app(settings=None, *, runtime_factory=Runtime):
             if not path.exists():
                 raise Problem(404, "技能不存在")
             shutil.rmtree(path)
-        return {"restart_required": True}
+        return customization_changed()
 
     @app.get("/api/admin/users")
     def accounts(_=Depends(admin)):
@@ -550,6 +706,8 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                     db.execute("DELETE FROM logins WHERE username=?", (username,))
         return {"ok": True}
 
+    app.include_router(customizations, prefix="/api/customizations")
+    app.include_router(customizations, prefix="/admin/customizations", include_in_schema=False)
     app.mount("/static", StaticFiles(directory=ROOT / "web"), name="static")
     return app
 

@@ -76,10 +76,16 @@
       </div>
     </main>
     <main id="admin-view" class="admin-view" hidden>
-      <header class="workspace-header"><h1>管理配置</h1><a href="/">返回工作台</a></header>
+      <header class="workspace-header admin-header">
+        <h1>管理配置</h1>
+        <div class="row admin-header-actions">
+          <a href="/">返回工作台</a>
+          <button type="button" class="restart-button" data-panel="restart" aria-controls="panel-restart">应用重启</button>
+        </div>
+      </header>
       <div id="admin-content">
         <div id="admin-notice" class="notice" role="status" hidden></div>
-        <div id="restart-notice" class="restart" role="status" hidden>配置已保存。请手动重启应用以生效。</div>
+        <div id="restart-notice" class="restart" role="status" hidden></div>
         <div id="admin-tabs" class="tabs" role="navigation" aria-label="配置类别">
           <button data-panel="skills">技能</button>
           <button data-panel="mcp">MCP</button>
@@ -132,6 +138,16 @@
             <p id="key-status" class="muted"></p>
             <button class="primary" type="submit">保存模型</button>
           </form>
+        </section>
+
+        <section class="admin-card" id="panel-restart" hidden>
+          <h2>应用重启</h2>
+          <p id="restart-unavailable" class="muted">当前部署未启用网页重启，请通过部署工具重启应用。</p>
+          <div id="restart-controls" class="editor" hidden>
+            <label>服务器终端命令<input id="restart-command" readonly spellcheck="false"></label>
+            <p class="muted">重启会短暂中断服务。正在运行的任务可在服务恢复后重试。</p>
+            <button id="restart-application" class="primary" type="button">重启应用</button>
+          </div>
         </section>
 
         <section class="admin-card" id="panel-users" hidden>

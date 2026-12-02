@@ -1,5 +1,6 @@
 import asyncio
 import io
+import subprocess
 import zipfile
 
 import pytest
@@ -87,12 +88,14 @@ async def client_login(client, name):
     assert login.status_code == 200, login.text
 
 
-def make_app(tmp_path):
+def make_app(tmp_path, *, restart_unit=None, customizations_token=None):
     settings = Settings(
         data_dir=tmp_path,
         a2a_tokens={"first": "first-token", "other": "other-token"},
         feishu_app_id=None,
         feishu_app_secret=None,
+        restart_unit=restart_unit,
+        customizations_token=customizations_token,
     )
     db = Storage(tmp_path)
     for username, role in (("admin", "admin"), ("employee", "employee"), ("other", "employee")):
@@ -172,6 +175,9 @@ def test_admin_reads_adds_edits_and_restarts(tmp_path):
                 await client_login(admin, "admin")
                 result = (await admin.get("/api/admin/config")).json()
                 assert not result["restart_required"]
+                assert result["restart_command"] is None
+                assert (await admin.post("/api/admin/restart")).status_code == 503
+                instance_id = (await admin.get("/api/admin/restart")).json()["instance_id"]
                 assert result["model"]["model"] == "openai:deepseek-flash"
                 assert "api_key" not in result["model"]
                 skill = "/api/admin/skills/qa-skill"
@@ -231,8 +237,174 @@ def test_admin_reads_adds_edits_and_restarts(tmp_path):
             ) as admin:
                 await client_login(admin, "admin")
                 assert not (await admin.get("/api/admin/config")).json()["restart_required"]
+                assert (await admin.get("/api/admin/restart")).json()["instance_id"] != instance_id
 
     run(scenario)
+
+
+def test_shared_customizations_contract(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path)
+        prefix = "/api/customizations"
+        alias = "/admin/customizations"
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://local", headers=HEADERS
+            ) as client:
+                for path in (prefix, alias):
+                    assert (await client.get(path)).status_code == 401
+                await client_login(client, "employee")
+                for path in (prefix, alias):
+                    assert (await client.get(path)).status_code == 403
+                    assert (await client.delete(path + "/prompt")).status_code == 403
+                await client_login(client, "admin")
+                for path in (prefix, alias):
+                    cross_site = await client.delete(
+                        path + "/prompt", headers={"Sec-Fetch-Site": "cross-site"}
+                    )
+                    assert cross_site.status_code == 403
+                original = (await client.get(prefix)).json()
+                assert set(original) == {"prompt", "mcp", "model", "skills", "restart_required"}
+                assert set(original["model"]) == {"model", "base_url"}
+                assert all(
+                    set(skill) == {"name", "description", "editable"}
+                    for skill in original["skills"]
+                )
+                assert not original["restart_required"]
+                changed = {"restart_required": True}
+                assert (
+                    await client.put(prefix + "/prompt", json={"text": "# Shared prompt"})
+                ).json() == changed
+                mcp = '[servers.qa]\ntransport="http"\nurl="https://example.invalid/mcp"\ninclude_tools=["search"]\n'
+                assert (await client.put(alias + "/mcp", json={"text": mcp})).json() == changed
+                assert (
+                    await client.put(
+                        prefix + "/model",
+                        json={"model": "openai:qa", "base_url": None, "api_key": "fixture-key"},
+                    )
+                ).json() == changed
+                bundle = io.BytesIO()
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    archive.writestr("SKILL.md", "---\nname: qa\ndescription: QA fixture\n---\n")
+                skill = "/skills/qa"
+                assert (
+                    await client.put(prefix + skill, files={"file": ("qa.zip", bundle.getvalue())})
+                ).json() == changed
+                saved = (await client.get(alias)).json()
+                assert saved == (await client.get(prefix)).json()
+                assert saved["prompt"] == "# Shared prompt" and saved["mcp"] == mcp
+                assert saved["model"] == {"model": "openai:qa", "base_url": None}
+                assert {"name": "qa", "description": "QA fixture", "editable": True} in saved[
+                    "skills"
+                ]
+                assert saved["restart_required"]
+                for suffix in ("/prompt", "/mcp", skill):
+                    assert (await client.delete(prefix + suffix)).json() == changed
+                cleared = (await client.get(prefix)).json()
+                assert cleared["prompt"] == cleared["mcp"] == ""
+                assert cleared["skills"] == original["skills"]
+
+    run(scenario)
+
+
+def test_customizations_bearer_is_scoped_to_the_shared_api(tmp_path):
+    async def scenario():
+        token = "fixture-management-token-for-customizations"
+        app = make_app(tmp_path, customizations_token=token)
+        operation = app.openapi()["paths"]["/api/customizations/prompt"]["put"]
+        assert {"HTTPBearer": []} in operation["security"]
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://local"
+            ) as client:
+                headers = {"Authorization": "Bearer " + token}
+                for prefix in ("/api/customizations", "/admin/customizations"):
+                    assert (await client.get(prefix, headers=headers)).status_code == 200
+                    for invalid_headers in ({}, {"Authorization": "Bearer wrong"}):
+                        rejected = await client.put(
+                            prefix + "/prompt", headers=invalid_headers, json={"text": "shared"}
+                        )
+                        assert rejected.status_code == 401
+                        assert rejected.headers["WWW-Authenticate"] == "Bearer"
+                    assert (
+                        await client.put(
+                            prefix + "/prompt", headers=headers, json={"text": "shared"}
+                        )
+                    ).status_code == 200
+                    assert (await client.get(prefix, headers=headers)).json()["restart_required"]
+                response = await client.put(
+                    "/api/customizations/model",
+                    headers=headers,
+                    json={"model": "openai:deepseek-flash", "api_key": "fixture", "base_url": None},
+                )
+                assert response.status_code == 200
+                assert (await client.get("/api/customizations", headers=headers)).json()[
+                    "model"
+                ] == {
+                    "model": "openai:deepseek-flash",
+                    "base_url": None,
+                }
+                for path in ("/api/admin/restart", "/api/admin/users"):
+                    assert (await client.get(path, headers=headers)).status_code == 401
+                assert (
+                    await client.post("/api/admin/restart", headers={**headers, **HEADERS})
+                ).status_code == 401
+
+    run(scenario)
+
+
+def test_restart_requires_same_origin_admin_and_queues_only_configured_unit(tmp_path, monkeypatch):
+    calls = []
+
+    def systemctl(command, **options):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, command, stderr="unit unavailable")
+
+    monkeypatch.setattr("product_agent.app.subprocess.run", systemctl)
+
+    async def scenario():
+        app = make_app(tmp_path, restart_unit="product-content-agent.service")
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://local", headers=HEADERS
+            ) as client:
+                route = "/api/admin/restart"
+                assert (await client.post(route)).status_code == 401
+                await client_login(client, "employee")
+                assert (await client.post(route)).status_code == 403
+                await client_login(client, "admin")
+                assert (
+                    await client.post(route, headers={"Sec-Fetch-Site": "cross-site"})
+                ).status_code == 403
+                config = (await client.get("/api/admin/config")).json()
+                assert (
+                    config["restart_command"]
+                    == "systemctl --user restart product-content-agent.service"
+                )
+                assert not calls
+                failure = await client.post(route)
+                assert failure.status_code == 503
+                assert "unit unavailable" not in failure.text
+                queued = await client.post(route, json={"unit": "another.service"})
+                assert queued.status_code == 202
+                assert queued.json() == (await client.get(route)).json()
+                assert (await client.post(route)).json() == queued.json()
+
+    run(scenario)
+    assert (
+        calls
+        == [
+            [
+                "/usr/bin/systemctl",
+                "--user",
+                "--no-block",
+                "restart",
+                "product-content-agent.service",
+            ]
+        ]
+        * 2
+    )
 
 
 def test_a2a_upload_input_required_resume_and_ownership(tmp_path):

@@ -1,9 +1,12 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const adminPanelButtons = $("admin-view").querySelectorAll("button[data-panel]");
 const kinds = { detail: "产品详情页", training: "培训资料" };
 const stages = { queued: "排队中…", parsing: "正在解析资料…", generating: "正在生成成品…" };
 const sourceStatus = { pending: "待解析", parsing: "解析中", ready: "已就绪", warning: "部分解析", failed: "解析失败" };
+const restartStorageKey = "product-agent-restart";
+const restartWaiting = "正在等待应用恢复。服务短暂断开属正常情况，请保留此页面。";
 let sid = null;
 let current = null;
 let pending = false;
@@ -31,8 +34,8 @@ function showMessage(id, message) {
   $(id).hidden = !message;
 }
 
-async function api(path, method = "GET", body) {
-  const options = { method, headers: { "X-Product-Console": "1" } };
+async function api(path, method = "GET", body, signal) {
+  const options = { method, signal, headers: { "X-Product-Console": "1" } };
   if (body instanceof FormData) {
     options.body = body;
   } else if (body !== undefined) {
@@ -44,6 +47,7 @@ async function api(path, method = "GET", body) {
     const data = await response.json().catch(() => ({}));
     const error = new Error(data.detail || "请求失败，请稍后重试。");
     error.status = response.status;
+    error.hasDetail = typeof data.detail === "string";
     throw error;
   }
   return response.json();
@@ -62,6 +66,11 @@ async function showShell(user) {
     $("admin-view").hidden = false;
     selectPanel("skills");
     await loadAdmin();
+    const restart = sessionStorage.getItem(restartStorageKey);
+    if (restart) {
+      selectPanel("restart");
+      await runUI(() => trackRestart(JSON.parse(restart)), "admin-notice");
+    }
   } else {
     $("workspace").hidden = false;
     await loadSessions(true);
@@ -249,7 +258,7 @@ function openDialog(title, value, action, password = false) {
 }
 
 function selectPanel(panel) {
-  for (const button of $("admin-tabs").querySelectorAll("button")) {
+  for (const button of adminPanelButtons) {
     button.setAttribute("aria-current", button.dataset.panel === panel ? "true" : "false");
     $("panel-" + button.dataset.panel).hidden = button.dataset.panel !== panel;
   }
@@ -257,15 +266,13 @@ function selectPanel(panel) {
 
 async function loadAdmin() {
   const data = await api("/admin/config");
-  $("restart-notice").hidden = !data.restart_required;
+  updateAdminStatus(data);
   $("mcp-text").value = data.mcp;
   $("instructions-text").value = data.instructions;
   $("model-id").value = data.model.model || "";
   $("model-url").value = data.model.base_url || "";
   $("model-key").value = "";
   $("key-status").textContent = data.model.key_set ? "凭据已设置" : "尚未设置凭据";
-  showMessage("mcp-status", data.mcp_unavailable.length
-    ? "当前运行中不可用的 MCP 服务：" + data.mcp_unavailable.join("、") : "");
   $("skill-list").replaceChildren(...data.skills.map((skill) => {
     const row = element("div", null, "skill-entry");
     const info = element("div");
@@ -279,6 +286,67 @@ async function loadAdmin() {
     return row;
   }));
   await loadUsers();
+}
+
+function updateAdminStatus(data) {
+  $("restart-command").value = data.restart_command || "";
+  $("restart-controls").hidden = !data.restart_command;
+  $("restart-unavailable").hidden = Boolean(data.restart_command);
+  updateRestartNotice(data.restart_required);
+  showMessage("mcp-status", data.mcp_unavailable.length
+    ? "当前运行中不可用的 MCP 服务：" + data.mcp_unavailable.join("、") : "");
+}
+
+function updateRestartNotice(required) {
+  const message = $("restart-command").value
+    ? "配置已保存。请前往「应用重启」使改动生效。"
+    : "配置已保存。请手动重启应用以生效。";
+  showMessage("restart-notice", required ? message : "");
+}
+
+async function restartApplication() {
+  if (!window.confirm("重启会短暂中断服务。确定重启应用？")) return;
+  await trackRestart();
+}
+
+async function trackRestart(attempt) {
+  const button = $("restart-application");
+  button.disabled = true;
+  try {
+    if (!attempt) {
+      showMessage("admin-notice", "正在提交重启请求，请保留此页面。");
+      const previous = await api("/admin/restart", "GET", undefined, AbortSignal.timeout(3000));
+      attempt = { instanceId: previous.instance_id, deadline: Date.now() + 180_000 };
+      sessionStorage.setItem(restartStorageKey, JSON.stringify(attempt));
+      try {
+        const accepted = await api("/admin/restart", "POST", undefined, AbortSignal.timeout(12000));
+        attempt.instanceId = accepted.instance_id;
+        sessionStorage.setItem(restartStorageKey, JSON.stringify(attempt));
+      } catch (error) {
+        if (error.status && (error.status < 500 || error.hasDetail)) throw error;
+      }
+    }
+    showMessage("admin-notice", restartWaiting);
+    while (Date.now() < attempt.deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      try {
+        const status = await api("/admin/restart", "GET", undefined, AbortSignal.timeout(3000));
+        if (status.instance_id === attempt.instanceId) continue;
+        const config = await api("/admin/config", "GET", undefined, AbortSignal.timeout(5000));
+        updateAdminStatus(config);
+        showMessage("admin-notice", config.restart_required
+          ? "应用已重启，仍有配置等待生效。"
+          : "应用已重启，已保存的配置已加载。");
+        return;
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) throw error;
+      }
+    }
+    throw new Error("未能确认服务已恢复。请检查服务器上的服务状态。");
+  } finally {
+    sessionStorage.removeItem(restartStorageKey);
+    button.disabled = false;
+  }
 }
 
 async function loadUsers() {
@@ -418,9 +486,10 @@ $("accept-partial").addEventListener("click", () => runUI(
   () => startTurn({ accept_partial: true, text: "用已解析资料继续" })));
 $("retry").addEventListener("click", () => runUI(() => startTurn({ retry: true })));
 
-for (const button of $("admin-tabs").querySelectorAll("button")) {
+for (const button of adminPanelButtons) {
   button.addEventListener("click", () => selectPanel(button.dataset.panel));
 }
+$("restart-application").addEventListener("click", () => runUI(restartApplication, "admin-notice"));
 $("new-skill").addEventListener("click", () => {
   skillSelection += 1;
   openSkill();
@@ -438,25 +507,25 @@ bindForm("skill-form", async () => {
 bindForm("skill-zip-form", async () => {
   const data = new FormData();
   data.append("file", $("zip-file").files[0]);
-  await api("/admin/skills/" + encodeURIComponent($("zip-name").value.trim()), "PUT", data);
+  await api("/customizations/skills/" + encodeURIComponent($("zip-name").value.trim()), "PUT", data);
   $("skill-zip-form").reset();
   await loadAdmin();
   showMessage("admin-notice", "技能包已保存。");
 });
 bindForm("mcp-form", async () => {
-  await api("/admin/mcp", "PUT", { text: $("mcp-text").value });
-  $("restart-notice").hidden = false;
+  await api("/customizations/mcp", "PUT", { text: $("mcp-text").value });
+  updateRestartNotice(true);
   showMessage("admin-notice", "MCP 配置已保存。");
 });
 bindForm("instructions-form", async () => {
-  await api("/admin/instructions", "PUT", { text: $("instructions-text").value });
-  $("restart-notice").hidden = false;
+  await api("/customizations/prompt", "PUT", { text: $("instructions-text").value });
+  updateRestartNotice(true);
   showMessage("admin-notice", "指令已保存。");
 });
 bindForm("model-form", async () => {
-  await api("/admin/model", "PUT", { model: $("model-id").value.trim(),
+  await api("/customizations/model", "PUT", { model: $("model-id").value.trim(),
     base_url: $("model-url").value.trim() || null, api_key: $("model-key").value });
-  $("restart-notice").hidden = false;
+  updateRestartNotice(true);
   $("model-key").value = "";
   $("key-status").textContent = "凭据已设置";
   showMessage("admin-notice", "模型配置已保存。");

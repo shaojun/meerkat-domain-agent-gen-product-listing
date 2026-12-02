@@ -98,13 +98,14 @@ class Runtime:
         model = self.assets.model()
         if model is None:
             return
-        self.price_deepseek = model.model == DEEPSEEK_MODEL and model.base_url == DEEPSEEK_ENDPOINT
+        base_url = model.effective_base_url
+        self.price_deepseek = model.model == DEEPSEEK_MODEL and base_url == DEEPSEEK_ENDPOINT
         from .docker_backend import tar_of
 
         self.skill_archive = tar_of((f"{SKILLS}/{path}", data) for path, data in self.skills)
         options = {"api_key": model.api_key, "timeout": 90, "max_retries": 1}
-        if model.base_url:
-            options["base_url"] = model.base_url
+        if base_url:
+            options["base_url"] = base_url
         if model.model == DEEPSEEK_MODEL:
             from .deepseek import DeepSeekChatOpenAI
 

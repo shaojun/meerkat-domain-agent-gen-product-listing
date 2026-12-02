@@ -110,6 +110,10 @@ textarea { line-height: 1.55; resize: vertical; }
 .item span, .item a, .item button { font-size: .78rem; }
 .item button { padding: .28rem .5rem; }
 .admin-view { min-width: 0; }
+.admin-header { flex-wrap: wrap; }
+.admin-header-actions { gap: .85rem; }
+.restart-button { background: #9a3e28; border-color: #9a3e28; color: white; font-weight: 650; }
+.restart-button:hover, .restart-button[aria-current="true"] { background: #77301f; border-color: #77301f; }
 #admin-content { max-width: 980px; padding: clamp(1rem, 3vw, 2.3rem); margin-inline: auto; }
 .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
 .tabs button[aria-current="true"] { color: white; border-color: var(--forest); background: var(--forest); }

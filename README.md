@@ -25,11 +25,26 @@ uv run product-agent serve
 
 - 输入支持 PDF（含扫描页）、DOC/DOCX、XLS/XLSX、TXT、Markdown、CSV、PNG 与 JPEG。单文件最大 25 MiB，每批最多 10 份，每个会话最多 50 份。使用本地基础解析时，PDF 最多 150 页，Excel 最多 25 个工作表，每个工作表最多解析 1,000 行、60 列。超预算或部分解析会显示结果和原因，用户可决定是否使用已解析资料继续。
 - 管理页可查看、新建和在线编辑 `SKILL.md`，或上传带脚本与素材的完整 skill ZIP。ZIP 可从根目录提供 `SKILL.md`，也可包含同名顶层目录。容器中的 skill 文件位于 `/workspace/skills/<name>/`，脚本可通过 `python` 或 `bash` 执行。额外系统依赖应加入沙箱镜像。
-- 管理页可编辑 `instructions.md`、MCP TOML、模型 ID、Base URL 和只写 API key。全部设置持久化到 `data/config`，保存后手动重启应用。MCP 独立启用，配置 Streamable HTTP URL、允许使用的工具及可选请求头环境变量。服务器连接失败时在管理页显示，其他 MCP 或基本功能可继续使用。
+- 管理页可编辑 `instructions.md`、MCP TOML、模型 ID、Base URL 和只写 API key。全部设置持久化到 `data/config`，与技能改动一样在下次启动时加载。MCP 独立启用，配置 Streamable HTTP URL、允许使用的工具及可选请求头环境变量。服务器连接失败时在管理页显示，其他 MCP 或基本功能可继续使用。
+- 管理员保存改动后，可在「管理配置 → 应用重启」确认重启，并查看服务恢复状态。由 systemd 用户服务托管时，在服务器环境中将 `PRODUCT_AGENT_RESTART_UNIT` 设为本应用的单元名称，例如 `product-content-agent.service`。页面会显示对应的 `systemctl --user restart product-content-agent.service` 命令。未设置该变量时，由部署方手动重启。
 - 资料会经已配置的模型提供商处理。MCP 工具按配置享有网络访问，由部署方管理工具权限和用途。模型及 MCP 凭据由服务端读取，Docker 沙箱仅获得执行所需资料。
 - 每个会话以不可猜测的会话 ID 分配独立容器和卷。不同员工的会话通过授权隔离，同一员工的不同会话也各有沙箱。脚本以非 root 在无网络容器中运行。宿主进程运行 Agent 和模型调用，读取容器生成的文件并保存交付物。
 - 沙箱默认空闲 10 分钟自动停止，停止 3 天后自动删除容器及其工作卷。维护每 30 秒扫描一次，正在运行任务的会话受保护。保留时间可通过 `PRODUCT_AGENT_SANDBOX_RETENTION_SECONDS` 调整，设为 0 保留停止后的卷。卷回收不影响宿主保存的资料和历史成品，下次打开任务会按需重建沙箱并重新挂载所需资料。每个部署使用独立的 `PRODUCT_AGENT_SANDBOX_PREFIX`。
 - 备份时先停止服务，保存 `PRODUCT_AGENT_DATA_DIR` 和宿主配置。数据目录含原件、解析素材、成品、会话、检查点与管理配置。需要保留旧会话在 graph 中的归档上下文时，同时保留以 `PRODUCT_AGENT_SANDBOX_PREFIX` 命名的 Docker 卷。归档操作保留历史文件。宿主资料保留与清理由部署方按企业要求安排。
+
+外部管理台通过自身后端调用统一的自定义配置接口，见 [Swagger](http://127.0.0.1:8780/docs) 中的 **Agent customizations**。部署时配置至少 32 个字符的 `PRODUCT_AGENT_CUSTOMIZATIONS_TOKEN`，请求携带 `Authorization: Bearer <token>`。该凭据只适用于自定义配置接口。内置管理台使用管理员会话 Cookie，登录及写请求携带 `X-Product-Console: 1`。
+
+| 方法和路径 | 请求或返回内容 |
+| --- | --- |
+| `GET /api/customizations` | `prompt`、`mcp`、`skills`、`model`、`restart_required` |
+| `PUT /api/customizations/prompt` | JSON `{"text":"<instructions.md>"}` |
+| `PUT /api/customizations/mcp` | JSON `{"text":"<MCP TOML>"}` |
+| `PUT /api/customizations/model` | JSON `{"model":"openai:deepseek-flash","base_url":null,"api_key":"<key>"}`，API key 仅写入 |
+| `PUT /api/customizations/skills/{name}` | multipart `file` 字段上传技能 ZIP |
+| `DELETE /api/customizations/prompt` 或 `DELETE /api/customizations/mcp` | 清空指令或 MCP 配置 |
+| `DELETE /api/customizations/skills/{name}` | 删除自定义技能 |
+
+`/admin/customizations` 也可使用相同的子路径、请求格式和管理员认证。写入后可通过管理台重启。各 Agent 按自己的运行时校验模型和 MCP 配置。此应用支持 Streamable HTTP，并要求设置 `include_tools`。
 
 MCP 配置示例
 
