@@ -88,6 +88,8 @@ jq -n --arg id "$FILE_ID" '{
 
 启用 Nacos 时配置 `PRODUCT_AGENT_A2A_URL`、`PRODUCT_AGENT_NACOS_URL`、命名空间、注册账号及密码。`PRODUCT_AGENT_A2A_NAME` 默认为 `product-listing-and-staff-training-agent`，对应的 Nacos 运行时服务名为 `rad-product-listing-and-staff-training-agent-a2a`。调用方须能访问 `A2A_URL`。定义、实例、心跳和正常注销由应用维护。修改已发布的 Card 时提高 `PRODUCT_AGENT_A2A_VERSION`。
 
+**当前部署限制。** `PRODUCT_AGENT_A2A_URL` 同时用于生成 Agent Card 的接口 URL、文档 URL 和 Nacos 运行端点。第一个副本发布定义后，另一个使用不同地址的同名同版本副本会因 Card 内容不同而无法注册。当前要让多个副本各自注册并接受 Portal 管理，请使用不同的 `PRODUCT_AGENT_A2A_NAME`，并为每个副本分配独立的 origin 和 `PRODUCT_AGENT_DATA_DIR`。若要让副本共享同一名称和版本，应用需要让 Card 使用共享的稳定地址，并为各副本单独登记运行端点。
+
 ## 飞书私聊与群聊
 
 在本机 `.env` 设置 `PRODUCT_AGENT_FEISHU_APP_ID` 和 `PRODUCT_AGENT_FEISHU_APP_SECRET` 后启动服务。应用由飞书官方 SDK 主动连接飞书，使用 `GET /health` 的 `feishu.connected` 检查连接。如果需要限定租户，可设置 `PRODUCT_AGENT_FEISHU_TENANT_KEY`。
