@@ -178,28 +178,27 @@ class Storage:
                 ).fetchone()["id"]
         return self.session(owner, sid)
 
-    def route_feishu_message(self, owner, event_id, *, reset=False):
-        """Deduplicate and bind an event to the user's active Feishu session."""
+    def route_feishu_message(self, owner, event_id, *, external="dm", reset=False, start=True):
+        """Deduplicate and route a private conversation or a group topic."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                "SELECT id FROM sessions WHERE owner=? AND external=?", (owner, external)
+            ).fetchone()
+            if current is None and not start:
+                return None
             if not db.execute(
                 "INSERT OR IGNORE INTO feishu_events VALUES(?,?)", (event_id, time.time())
             ).rowcount:
                 return None
-            if reset:
-                db.execute(
-                    "UPDATE sessions SET external=NULL WHERE owner=? AND external='dm'",
-                    (owner,),
-                )
-            current = db.execute(
-                "SELECT id FROM sessions WHERE owner=? AND external='dm'", (owner,)
-            ).fetchone()
             if current:
-                return current["id"]
+                if not reset:
+                    return current["id"]
+                db.execute("UPDATE sessions SET external=NULL WHERE id=?", (current["id"],))
             sid = new_id()
             db.execute(
-                "INSERT INTO sessions(id,owner,external,title,updated) VALUES(?,?,'dm',?,?)",
-                (sid, owner, "新会话", time.time()),
+                "INSERT INTO sessions(id,owner,external,title,updated) VALUES(?,?,?,?,?)",
+                (sid, owner, external, "新会话", time.time()),
             )
             return sid
 

@@ -48,14 +48,30 @@ def admin_flow(page, base, username, password, suffix, employees):
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.writestr("SKILL.md", amended)
         archive.writestr("scripts/check.py", "print('ok')\n")
-    page.get_by_label("技能包名称", exact=True).fill(skill)
     page.get_by_label("ZIP 文件", exact=True).set_input_files(
         {"name": "skill.zip", "mimeType": "application/zip", "buffer": bundle.getvalue()}
     )
-    page.get_by_role("button", name="上传技能包").click()
-    expect(page.get_by_text("技能包已保存。", exact=True)).to_be_visible()
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="导入技能包").click()
+    expect(page.get_by_text(f"技能「{skill}」已替换。", exact=True)).to_be_visible()
     entry.get_by_role("button", name="查看与编辑").click()
     expect(page.get_by_text("文件：SKILL.md、scripts/check.py", exact=True)).to_be_visible()
+
+    delete = entry.get_by_role("button", name=f"删除技能 {skill}")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    delete.click()
+    expect(entry).to_be_visible()
+    page.once("dialog", lambda dialog: dialog.accept())
+    delete.click()
+    expect(page.get_by_text(f"技能「{skill}」已删除。", exact=True)).to_be_visible()
+    expect(page.locator("#restart-notice")).to_be_visible()
+    expect(entry).to_have_count(0)
+    expect(page.get_by_label("SKILL.md", exact=True)).to_be_hidden()
+    page.reload()
+    expect(page.get_by_text("product-detail", exact=True)).to_be_visible()
+    expect(entry).to_have_count(0)
+    for name in ("product-detail", "staff-training"):
+        expect(page.get_by_role("button", name=f"删除技能 {name}")).to_have_count(0)
 
     page.get_by_role("button", name="MCP", exact=True).click()
     editor = page.get_by_label("MCP TOML", exact=True)
@@ -161,7 +177,7 @@ def main():
             admin = browser.new_page()
             admin_flow(admin, base, args.admin, password, suffix, employees)
             print(
-                "Admin UI: skill view/add/edit/ZIP, MCP view/add/edit/reload, model and accounts OK"
+                "Admin UI: skill view/add/edit/ZIP/delete, MCP view/add/edit/reload, model and accounts OK"
             )
             employee = browser.new_page()
             file_path = employee_flow(employee, base, employees[0])

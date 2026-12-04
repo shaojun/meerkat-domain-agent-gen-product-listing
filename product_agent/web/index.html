@@ -99,15 +99,16 @@
           <div id="skill-list" class="skill-list"></div>
           <form id="skill-form" class="editor" hidden>
             <label>技能名称<input id="skill-name" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64" required placeholder="customer-faq"></label>
-            <label>SKILL.md<textarea id="skill-text" rows="12" spellcheck="false" required></textarea></label>
+            <label>SKILL.md<textarea id="skill-text" rows="12" spellcheck="false" aria-describedby="skill-text-help" required></textarea></label>
+            <p id="skill-text-help" class="muted">name 须与上方技能名称一致，description 填写技能用途。纯数字值请加英文双引号，例如 <code>name: "1111"</code>。</p>
             <p id="skill-files" class="muted"></p>
             <button class="primary" type="submit">保存技能</button>
           </form>
           <form id="skill-zip-form" class="editor zip-form">
-            <h3>安装或替换技能包</h3>
-            <label>技能包名称<input id="zip-name" pattern="[a-z0-9]+(-[a-z0-9]+)*" required></label>
+            <h3>导入技能 ZIP</h3>
             <label>ZIP 文件<input id="zip-file" type="file" accept=".zip" required></label>
-            <button type="submit">上传技能包</button>
+            <p class="muted">从包内 SKILL.md 读取技能名称。同名时需确认是否替换整个技能目录。</p>
+            <button id="import-skill" type="submit">导入技能包</button>
           </form>
         </section>
 

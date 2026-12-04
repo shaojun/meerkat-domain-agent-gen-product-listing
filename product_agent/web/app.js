@@ -48,6 +48,7 @@ async function api(path, method = "GET", body, signal) {
     const error = new Error(data.detail || "请求失败，请稍后重试。");
     error.status = response.status;
     error.hasDetail = typeof data.detail === "string";
+    error.data = data;
     throw error;
   }
   return response.json();
@@ -273,19 +274,51 @@ async function loadAdmin() {
   $("model-url").value = data.model.base_url || "";
   $("model-key").value = "";
   $("key-status").textContent = data.model.key_set ? "凭据已设置" : "尚未设置凭据";
-  $("skill-list").replaceChildren(...data.skills.map((skill) => {
+  renderSkills(data.skills);
+  await loadUsers();
+}
+
+function renderSkills(skills) {
+  $("skill-list").replaceChildren(...skills.map((skill) => {
     const row = element("div", null, "skill-entry");
     const info = element("div");
+    const actions = element("div", null, "row");
+    const path = "/admin/skills/" + encodeURIComponent(skill.name);
     info.append(element("strong", skill.name), element("p", skill.description, "muted"));
-    row.append(info, control("查看与编辑", () => runUI(async () => {
+    actions.append(control("查看与编辑", () => runUI(async () => {
       const selection = ++skillSelection;
       $("skill-form").hidden = true;
-      const source = await api("/admin/skills/" + encodeURIComponent(skill.name));
-      if (selection === skillSelection) openSkill(source);
+      const source = await api(path);
+      if (selection === skillSelection && row.isConnected) openSkill(source);
     }, "admin-notice")));
+    if (!["product-detail", "staff-training"].includes(skill.name)) {
+      const remove = control("删除", () => runUI(async () => {
+        if (!window.confirm(`删除技能「${skill.name}」及其全部文件？重启应用后生效。`)) return;
+        remove.disabled = true;
+        try {
+          const result = await api(path, "DELETE");
+          row.remove();
+          if ($("skill-name").readOnly && $("skill-name").value === skill.name) {
+            $("skill-form").hidden = true;
+          }
+          updateRestartNotice(result.restart_required);
+          showMessage("admin-notice", `技能「${skill.name}」已删除。`);
+        } finally {
+          remove.disabled = false;
+        }
+      }, "admin-notice"));
+      remove.setAttribute("aria-label", `删除技能 ${skill.name}`);
+      actions.append(remove);
+    }
+    row.append(info, actions);
     return row;
   }));
-  await loadUsers();
+}
+
+async function refreshSkills() {
+  const data = await api("/admin/config");
+  renderSkills(data.skills);
+  updateAdminStatus(data);
 }
 
 function updateAdminStatus(data) {
@@ -498,19 +531,44 @@ bindForm("skill-form", async () => {
   const name = $("skill-name").value.trim();
   const text = $("skill-text").value;
   const selection = ++skillSelection;
-  await api("/admin/skills/" + encodeURIComponent(name) + "/text", "PUT", { text });
-  await loadAdmin();
-  const saved = await api("/admin/skills/" + encodeURIComponent(name));
+  const path = "/admin/skills/" + encodeURIComponent(name);
+  const create = $("skill-name").readOnly ? "" : "?create_only=true";
+  await api(path + "/text" + create, "PUT", { text });
+  await refreshSkills();
+  const saved = await api(path);
   if (selection === skillSelection) openSkill(saved);
   showMessage("admin-notice", "技能已保存。");
 });
 bindForm("skill-zip-form", async () => {
+  const button = $("import-skill");
+  const input = $("zip-file");
+  if (button.disabled) return;
   const data = new FormData();
-  data.append("file", $("zip-file").files[0]);
-  await api("/customizations/skills/" + encodeURIComponent($("zip-name").value.trim()), "PUT", data);
-  $("skill-zip-form").reset();
-  await loadAdmin();
-  showMessage("admin-notice", "技能包已保存。");
+  data.append("file", input.files[0]);
+  input.disabled = button.disabled = true;
+  try {
+    let result;
+    try {
+      result = await api("/admin/skills", "POST", data);
+    } catch (error) {
+      if (error.status !== 409 || !error.data?.name) throw error;
+      if (!window.confirm(
+        `替换技能「${error.data.name}」？新包会覆盖 SKILL.md、脚本和素材，旧包中未包含在新包里的文件会被移除。`
+      )) return;
+      data.set("replace", "true");
+      result = await api("/admin/skills", "POST", data);
+    }
+    $("skill-zip-form").reset();
+    await refreshSkills();
+    if (!$("skill-form").hidden && $("skill-name").readOnly && $("skill-name").value === result.name) {
+      const selection = ++skillSelection;
+      const saved = await api("/admin/skills/" + encodeURIComponent(result.name));
+      if (selection === skillSelection) openSkill(saved);
+    }
+    showMessage("admin-notice", `技能「${result.name}」已${result.replaced ? "替换" : "导入"}。`);
+  } finally {
+    input.disabled = button.disabled = false;
+  }
 });
 bindForm("mcp-form", async () => {
   await api("/customizations/mcp", "PUT", { text: $("mcp-text").value });

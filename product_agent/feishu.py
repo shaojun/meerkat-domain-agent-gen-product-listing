@@ -1,9 +1,10 @@
-"""Optional Feishu private-chat adapter using the official long connection SDK."""
+"""Feishu private chats and group topics over the official long connection SDK."""
 
 import asyncio
 import contextlib
 import json
 import logging
+import re
 import threading
 from hashlib import sha256
 from weakref import WeakValueDictionary
@@ -38,7 +39,7 @@ def usage_footer(usage, price_deepseek):
 
 
 def message_content(kind, body):
-    """Extract text and (resource key, name, type) from a private message."""
+    """Extract text and (resource key, name, type) from a message."""
     if kind == "text":
         return body.get("text", "").strip(), []
     if kind == "file":
@@ -85,6 +86,8 @@ class Feishu:
         self.closed = False
         self.tasks = set()
         self.locks = WeakValueDictionary()
+        self.bot_open_id = None
+        self.bot_identity_lock = asyncio.Lock()
 
     @property
     def running(self):
@@ -154,19 +157,33 @@ class Feishu:
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
+    async def bot_mentions(self, message):
+        mentions = message.get("mentions") or []
+        if not mentions:
+            return ()
+        async with self.bot_identity_lock:
+            if self.bot_open_id is None:
+                self.bot_open_id = await asyncio.to_thread(self.client.identity)
+        return tuple(
+            mention
+            for mention in mentions
+            if (mention.get("id") or {}).get("open_id") == self.bot_open_id
+        )
+
     async def handle(self, payload):
-        chat = None
+        target = None
         try:
             event = payload["event"]
             header, sender, msg = payload["header"], event["sender"], event["message"]
             tenant = header.get("tenant_key")
+            chat_type = msg.get("chat_type")
             if (
                 header.get("app_id") != self.settings.feishu_app_id
                 or not tenant
                 or (self.settings.feishu_tenant_key and tenant != self.settings.feishu_tenant_key)
                 or sender.get("sender_type") != "user"
                 or sender.get("tenant_key", tenant) != tenant
-                or msg.get("chat_type") != "p2p"
+                or chat_type not in ("p2p", "group")
             ):
                 return
             tenant = identifier(tenant)
@@ -174,34 +191,61 @@ class Feishu:
             mid = identifier(msg["message_id"])
             user = identifier(sender["sender_id"]["open_id"])
             store = self.service.storage
-            owner = f"feishu:{tenant}:{user}"
+            event_id = f"{tenant}:{mid}"
+            direct = chat_type == "p2p"
+            root = "dm"
+            if direct:
+                owner = f"feishu:{tenant}:{user}"
+                target = (chat, root)
+            else:
+                root = identifier(msg.get("root_id") or mid)
+                owner = f"feishu-group:{tenant}:{chat}"
+                mentions = await self.bot_mentions(msg)
+                sid = store.route_feishu_message(
+                    owner, event_id, external=root, start=bool(mentions)
+                )
+                if sid is None:
+                    return
+                target = (chat, root)
             kind = msg["message_type"]
             text, attachments = message_content(kind, json.loads(msg["content"]))
+            if not direct:
+                keys = {mention.get("key") for mention in mentions}
+                text = re.sub(
+                    r"@_user_\d+", lambda match: "" if match[0] in keys else match[0], text
+                ).strip()
             if len(text) > 20000 or not (text or attachments):
                 raise Problem(422, "请输入 1 到 20000 个字符，或上传资料。")
             if len(attachments) > MAX_FILES:
                 raise Problem(413, f"每条消息最多上传 {MAX_FILES} 份资料。")
             reset = kind == "text" and text == "/new"
-            sid = store.route_feishu_message(owner, f"{tenant}:{mid}", reset=reset)
-            if sid is None:
-                return
+            if direct:
+                sid = store.route_feishu_message(owner, event_id, reset=reset)
+                if sid is None:
+                    return
             receipt = asyncio.create_task(self.acknowledge(mid))
             self.tasks.add(receipt)
             receipt.add_done_callback(self.tasks.discard)
             if reset:
                 await receipt
+                if not direct:
+                    await self.send(*target, "请在群里发一条新消息并 @ 我，以开始新话题。")
+                    return
                 await self.send(
-                    chat,
+                    *target,
                     "已开始新会话。请上传新任务的产品资料。旧会话会保留，已提交的旧任务会继续处理。",
                 )
                 return
             async with self.locks.setdefault(sid, asyncio.Lock()):
                 LOGGER.info(
-                    "Feishu private message accepted (%s, %d attachments)", kind, len(attachments)
+                    "Feishu %s message accepted (%s, %d attachments)",
+                    chat_type,
+                    kind,
+                    len(attachments),
                 )
                 if not await receipt:
                     await self.send(
-                        chat,
+                        *target,
                         "已收到资料，正在下载和解析。" if attachments else "已收到，正在处理。",
                     )
                 if attachments:
@@ -224,22 +268,22 @@ class Feishu:
                 reply = result["reply"] + usage_footer(
                     usage.usage_metadata, self.service.runtime.price_deepseek
                 )
-                await self.send(chat, reply)
+                await self.send(*target, reply)
                 for item in store.outputs(rid):
                     key = await asyncio.to_thread(
                         self.client.upload, item["name"], (store.blobs / item["id"]).read_bytes()
                     )
                     uuid = sha256(f"{chat}:{item['id']}".encode()).hexdigest()[:48]
                     await asyncio.to_thread(
-                        self.client.send, chat, "dm", "file", {"file_key": key}, uuid=uuid
+                        self.client.send, *target, "file", {"file_key": key}, uuid=uuid
                     )
         except Exception as error:
             code = str(error) if isinstance(error, FeishuError) else type(error).__name__
-            LOGGER.warning("Feishu private turn failed (%s)", code)
-            if chat:
+            LOGGER.warning("Feishu turn failed (%s)", code)
+            if target:
                 try:
                     await self.send(
-                        chat,
+                        *target,
                         error.message
                         if isinstance(error, Problem)
                         else "处理未完成，请重发资料或要求。",
@@ -260,8 +304,8 @@ class Feishu:
             return False
         return True
 
-    async def send(self, chat, text):
-        await asyncio.to_thread(self.client.send, chat, "dm", "text", {"text": text})
+    async def send(self, chat, root, text):
+        await asyncio.to_thread(self.client.send, chat, root, "text", {"text": text})
 
     async def close(self):
         self.closed = True

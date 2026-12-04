@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     public_url: str | None = None
     secure_cookie: bool = False
     customizations_token: SecretStr | None = Field(default=None, min_length=32)
+    customizations_allow_unauthenticated: bool = False
     restart_unit: str | None = Field(
         default=None, max_length=255, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.service$"
     )
@@ -61,7 +62,7 @@ class Settings(BaseSettings):
     model_api_key: SecretStr | None = None
     model_api_key_env: str = "DEEPSEEK_API_KEY"
     a2a_url: str | None = None
-    a2a_name: str = "product-content-agent"
+    a2a_name: str = "product-listing-and-staff-training-agent"
     a2a_version: str = "0.1.0"
     a2a_tokens: dict[str, SecretStr] = Field(default_factory=dict)
     nacos_url: str | None = None

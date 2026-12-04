@@ -88,7 +88,9 @@ async def client_login(client, name):
     assert login.status_code == 200, login.text
 
 
-def make_app(tmp_path, *, restart_unit=None, customizations_token=None):
+def make_app(
+    tmp_path, *, restart_unit=None, customizations_token=None, allow_unauthenticated=False
+):
     settings = Settings(
         data_dir=tmp_path,
         a2a_tokens={"first": "first-token", "other": "other-token"},
@@ -96,6 +98,7 @@ def make_app(tmp_path, *, restart_unit=None, customizations_token=None):
         feishu_app_secret=None,
         restart_unit=restart_unit,
         customizations_token=customizations_token,
+        customizations_allow_unauthenticated=allow_unauthenticated,
     )
     db = Storage(tmp_path)
     for username, role in (("admin", "admin"), ("employee", "employee"), ("other", "employee")):
@@ -161,6 +164,92 @@ def test_employee_workflow_privacy_and_artifacts(tmp_path):
                 await client_login(other, "other")
                 assert (await other.get(route)).status_code == 404
                 assert (await other.get(f"/api/files/{html_id}")).status_code == 404
+
+    run(scenario)
+
+
+def test_admin_skill_creation_and_zip_import(tmp_path):
+    def package(name, *, wrapped=False, extra=None, description="包内说明"):
+        output = io.BytesIO()
+        prefix = f"{name}/" if wrapped else ""
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr(
+                prefix + "SKILL.md", f"---\nname: {name}\ndescription: {description}\n---\n"
+            )
+            if extra:
+                archive.writestr(prefix + extra, "fixture")
+        return {"file": ("upload.zip", output.getvalue())}
+
+    async def scenario():
+        app = make_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://local", headers=HEADERS
+            ) as client:
+                route = "/api/admin/skills"
+                assert (await client.post(route, files=package("qa-zip"))).status_code == 401
+                await client_login(client, "other")
+                assert (await client.post(route, files=package("qa-zip"))).status_code == 403
+                await client_login(client, "admin")
+
+                skill = route + "/1111"
+                create = skill + "/text?create_only=true"
+                unquoted = "---\nname: 1111 # keep comment\ndescription: 2222\n---\n# 技能说明\n"
+                result = await client.put(create, json={"text": unquoted})
+                assert result.status_code == 422
+                assert 'name: "1111"' in result.json()["detail"]
+                assert 'description: "2222"' in result.json()["detail"]
+                assert (await client.get(skill)).status_code == 404
+                body = unquoted.replace("1111", '"1111"').replace("2222", '"2222"')
+                result = await client.put(create, json={"text": body})
+                assert result.status_code == 200 and result.json()["restart_required"]
+                saved = (await client.get(skill)).json()["text"]
+                assert saved == body
+                assert (await client.put(create, json={"text": body})).status_code == 409
+                for invalid, detail in [
+                    (body.replace("1111", "another"), "name"),
+                    (body.replace('"2222"', "[]"), "description"),
+                    (body.replace('"2222"', "["), "YAML"),
+                ]:
+                    result = await client.put(skill + "/text", json={"text": invalid})
+                    assert result.status_code == 422 and detail in result.json()["detail"]
+
+                skill = route + "/qa-zip"
+                result = await client.post(
+                    route, files=package("qa-zip", wrapped=True, extra="assets/old.txt")
+                )
+                assert result.json() == {
+                    "name": "qa-zip",
+                    "replaced": False,
+                    "restart_required": True,
+                }
+                before = (await client.get(skill)).json()
+                update = package("qa-zip", extra="scripts/new.py")
+                conflict = await client.post(route, files=update)
+                assert conflict.status_code == 409 and conflict.json()["name"] == "qa-zip"
+                invalid = await client.post(
+                    route, data={"replace": "true"}, files=package("qa-zip", description="2222")
+                )
+                assert invalid.status_code == 422
+                assert 'description: "2222"' in invalid.json()["detail"]
+                assert (await client.get(skill)).json() == before
+                result = await client.post(route, data={"replace": "true"}, files=update)
+                assert result.status_code == 200 and result.json()["replaced"]
+                saved = (await client.get(skill)).json()
+                assert saved["files"] == ["SKILL.md", "scripts/new.py"]
+                result = await client.put(skill + "/text", json={"text": saved["text"] + "# 编辑"})
+                assert result.status_code == 200
+                assert (await client.get(skill)).json()["files"] == saved["files"]
+
+                for malformed in (
+                    {"file": ("bad.zip", b"bad")},
+                    package("qa-zip", extra="scripts/" + "名" * 86),
+                ):
+                    assert (
+                        await client.post(route, data={"replace": "true"}, files=malformed)
+                    ).status_code == 422
+                assert (await client.put(skill, files=package("other-skill"))).status_code == 422
+                assert (await client.get(skill)).json()["files"] == saved["files"]
 
     run(scenario)
 
@@ -253,6 +342,7 @@ def test_shared_customizations_contract(tmp_path):
             ) as client:
                 for path in (prefix, alias):
                     assert (await client.get(path)).status_code == 401
+                    assert (await client.delete(path + "/prompt")).status_code == 401
                 await client_login(client, "employee")
                 for path in (prefix, alias):
                     assert (await client.get(path)).status_code == 403
@@ -307,10 +397,58 @@ def test_shared_customizations_contract(tmp_path):
     run(scenario)
 
 
-def test_customizations_bearer_is_scoped_to_the_shared_api(tmp_path):
+def test_instance_web_api_and_console(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path, allow_unauthenticated=True)
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://local"
+            ) as client:
+                schema = (await client.get("/openapi.json")).json()
+                assert "security" not in schema["paths"]["/api/customizations/prompt"]["put"]
+                assert "/admin/customizations" not in schema["paths"]
+                assert (await client.get("/docs")).status_code == 200
+                console = await client.get("/web_console")
+                assert console.status_code == 200
+                assert console.content == (await client.get("/")).content
+                for prefix in ("/api/customizations", "/admin/customizations"):
+                    rejected = await client.put(
+                        prefix + "/prompt",
+                        headers={"Sec-Fetch-Site": "cross-site"},
+                        json={"text": "shared"},
+                    )
+                    assert rejected.status_code == 403
+                    assert (
+                        await client.put(prefix + "/prompt", json={"text": "shared"})
+                    ).status_code == 200
+                    assert (await client.get(prefix)).json()["restart_required"]
+                response = await client.put(
+                    "/api/customizations/model",
+                    json={"model": "openai:deepseek-flash", "api_key": "fixture", "base_url": None},
+                )
+                assert response.status_code == 200
+                assert (await client.get("/api/customizations")).json()["model"] == {
+                    "model": "openai:deepseek-flash",
+                    "base_url": None,
+                }
+                for path in ("/api/admin/restart", "/api/admin/users"):
+                    assert (await client.get(path)).status_code == 401
+                assert (await client.post("/api/admin/restart", headers=HEADERS)).status_code == 401
+                await client_login(client, "employee")
+                rejected = await client.put(
+                    "/api/customizations/prompt",
+                    headers={**HEADERS, "Authorization": "Bearer ignored"},
+                    json={"text": "shared"},
+                )
+                assert rejected.status_code == 403
+
+    run(scenario)
+
+
+def test_customizations_bearer_takes_precedence_over_network_opt_in(tmp_path):
     async def scenario():
         token = "fixture-management-token-for-customizations"
-        app = make_app(tmp_path, customizations_token=token)
+        app = make_app(tmp_path, customizations_token=token, allow_unauthenticated=True)
         operation = app.openapi()["paths"]["/api/customizations/prompt"]["put"]
         assert {"HTTPBearer": []} in operation["security"]
         async with app.router.lifespan_context(app):
@@ -319,36 +457,14 @@ def test_customizations_bearer_is_scoped_to_the_shared_api(tmp_path):
             ) as client:
                 headers = {"Authorization": "Bearer " + token}
                 for prefix in ("/api/customizations", "/admin/customizations"):
-                    assert (await client.get(prefix, headers=headers)).status_code == 200
-                    for invalid_headers in ({}, {"Authorization": "Bearer wrong"}):
-                        rejected = await client.put(
-                            prefix + "/prompt", headers=invalid_headers, json={"text": "shared"}
-                        )
-                        assert rejected.status_code == 401
-                        assert rejected.headers["WWW-Authenticate"] == "Bearer"
+                    for invalid in ({}, {"Authorization": "Bearer wrong"}):
+                        response = await client.get(prefix, headers=invalid)
+                        assert response.status_code == 401
+                        assert response.headers["WWW-Authenticate"] == "Bearer"
                     assert (
-                        await client.put(
-                            prefix + "/prompt", headers=headers, json={"text": "shared"}
-                        )
+                        await client.put(prefix + "/prompt", headers=headers, json={"text": "qa"})
                     ).status_code == 200
-                    assert (await client.get(prefix, headers=headers)).json()["restart_required"]
-                response = await client.put(
-                    "/api/customizations/model",
-                    headers=headers,
-                    json={"model": "openai:deepseek-flash", "api_key": "fixture", "base_url": None},
-                )
-                assert response.status_code == 200
-                assert (await client.get("/api/customizations", headers=headers)).json()[
-                    "model"
-                ] == {
-                    "model": "openai:deepseek-flash",
-                    "base_url": None,
-                }
-                for path in ("/api/admin/restart", "/api/admin/users"):
-                    assert (await client.get(path, headers=headers)).status_code == 401
-                assert (
-                    await client.post("/api/admin/restart", headers={**headers, **HEADERS})
-                ).status_code == 401
+                assert (await client.get("/api/admin/users", headers=headers)).status_code == 401
 
     run(scenario)
 
@@ -682,5 +798,123 @@ def test_feishu_routes_private_upload_reply_and_deduplicates(tmp_path, file_kind
                 release.set()
                 await task
             assert len([content for kind, content in events if kind == "file"]) == 2
+
+    run(scenario)
+
+
+def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
+    import json
+
+    from httpx import MockTransport, Response
+
+    from product_agent.feishu import Feishu
+    from product_agent.feishu_client import FeishuClient
+
+    async def scenario():
+        app = make_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            settings = Settings(feishu_app_id="cli_test", feishu_app_secret="fixture-secret")
+            sent = []
+            identity_checks = []
+
+            def respond(request):
+                path = request.url.path
+                if path.endswith("/tenant_access_token/internal"):
+                    return Response(
+                        200, json={"code": 0, "tenant_access_token": "fixture", "expire": 700}
+                    )
+                if path.endswith("/bot/v3/info"):
+                    identity_checks.append(path)
+                    return Response(200, json={"code": 0, "bot": {"open_id": "ou_bot"}})
+                if path.endswith("/resources/file_fixture"):
+                    return Response(200, content=b"product specifications")
+                if path.endswith("/reactions"):
+                    return Response(200, json={"code": 1})
+                if path.endswith("/files"):
+                    return Response(200, json={"code": 0, "data": {"file_key": "file_output"}})
+                assert path.endswith(("/reply", "/messages"))
+                body = json.loads(request.content)
+                sent.append((path, body))
+                return Response(200, json={"code": 0, "data": {"message_id": "om_reply"}})
+
+            adapter = Feishu(settings, app.state.service)
+            adapter.client.close()
+            adapter.client = FeishuClient(
+                "cli_test", "fixture-secret", transport=MockTransport(respond)
+            )
+
+            def event(mid, kind, content, *, mention=None, root=None, direct=False):
+                return {
+                    "header": {"app_id": "cli_test", "tenant_key": "tenant_fixture"},
+                    "event": {
+                        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_employee"}},
+                        "message": {
+                            "chat_id": "oc_group" if not direct else "oc_dm",
+                            "chat_type": "group" if not direct else "p2p",
+                            "message_id": mid,
+                            "root_id": root,
+                            "message_type": kind,
+                            "content": json.dumps(content),
+                            "mentions": [{"key": "@_user_1", "id": {"open_id": mention}}]
+                            if mention
+                            else [],
+                        },
+                    },
+                }
+
+            try:
+                await adapter.handle(
+                    event("om_other", "text", {"text": "@_user_1"}, mention="ou_other")
+                )
+                await adapter.handle(event("om_plain", "text", {"text": "培训资料"}))
+                assert not sent
+
+                await adapter.handle(
+                    event("om_topic", "text", {"text": "@_user_1 你好"}, mention="ou_bot")
+                )
+                assert "请先上传" in json.loads(sent[-1][1]["content"])["text"]
+                await adapter.handle(
+                    event(
+                        "om_file",
+                        "file",
+                        {
+                            "file_name": "fixture.txt",
+                            "file_key": "file_fixture",
+                        },
+                        root="om_topic",
+                    )
+                )
+                selection = event(
+                    "om_select",
+                    "text",
+                    {"text": "@_user_1 培训资料"},
+                    mention="ou_bot",
+                    root="om_topic",
+                )
+                await adapter.handle(selection)
+                before = len(sent)
+                await adapter.handle(selection)
+                assert len(sent) == before
+                assert len(identity_checks) == 1
+                assert (
+                    app.state.runtime.requests[-1][1]
+                    == "此前要求与补充：\n你好\n\n本轮要求：\n培训资料"
+                )
+                assert all(
+                    path.endswith("/om_topic/reply") and body["reply_in_thread"]
+                    for path, body in sent
+                )
+                assert sum(body["msg_type"] == "file" for _, body in sent) == 2
+
+                await adapter.handle(event("om_private", "text", {"text": "培训资料"}, direct=True))
+                assert sent[-1][1]["receive_id"] == "oc_dm"
+                assert "请先上传" in json.loads(sent[-1][1]["content"])["text"]
+                await adapter.handle(
+                    event("om_new_topic", "text", {"text": "@_user_1 培训资料"}, mention="ou_bot")
+                )
+                assert sent[-1][0].endswith("/om_new_topic/reply")
+                assert "请先上传" in json.loads(sent[-1][1]["content"])["text"]
+            finally:
+                adapter.client.close()
 
     run(scenario)

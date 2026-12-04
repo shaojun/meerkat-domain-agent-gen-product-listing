@@ -8,14 +8,13 @@ import logging
 import shutil
 import subprocess
 import tempfile
-import zipfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -38,7 +37,13 @@ from .feishu import Feishu
 from .nacos import NacosRegistry
 from .runtime import Runtime
 from .service import Service
-from .skill_upload import MAX_SKILL_BYTES, SKILL_NAME, extract_skill, skill_description
+from .skill_upload import (
+    MAX_SKILL_BYTES,
+    SKILL_NAME,
+    extract_skill,
+    skill_description,
+    validate_skill,
+)
 from .storage import MAX_FILES, MAX_UPLOAD, Problem, Storage, token_hash
 
 LOGGER = logging.getLogger(__name__)
@@ -94,6 +99,11 @@ class CustomizationSkill(BaseModel):
     name: str
     description: str
     editable: bool
+
+
+class SkillImportStatus(CustomizationStatus):
+    name: str
+    replaced: bool
 
 
 class CustomizationModel(BaseModel):
@@ -174,9 +184,14 @@ def create_app(settings=None, *, runtime_factory=Runtime):
     app = FastAPI(title="企业产品内容助手", version="0.1.0", lifespan=lifespan)
     card, task_store = a2a.install(app, settings, store)
     assets_lock = asyncio.Lock()
+    trusted_network_customizations = (
+        settings.customizations_allow_unauthenticated and settings.customizations_token is None
+    )
 
     def uses_console_session(request: Request) -> bool:
-        return "Authorization" not in request.headers and bool(request.cookies.get(COOKIE))
+        return bool(request.cookies.get(COOKIE)) and (
+            trusted_network_customizations or "Authorization" not in request.headers
+        )
 
     @app.middleware("http")
     async def web_security(request, call_next):
@@ -186,12 +201,13 @@ def create_app(settings=None, *, runtime_factory=Runtime):
             for prefix in ("/api/customizations", "/admin/customizations")
         )
         console_path = path.startswith("/api/") and not path.startswith("/api/a2a/")
-        if (console_path and not customization_path) or (
-            customization_path and uses_console_session(request)
-        ):
-            if request.method not in ("GET", "HEAD", "OPTIONS") and (
-                request.headers.get("X-Product-Console") != "1"
-                or request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            require_console_header = (console_path and not customization_path) or (
+                customization_path and uses_console_session(request)
+            )
+            cross_site = request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+            if ((console_path or customization_path) and cross_site) or (
+                require_console_header and request.headers.get("X-Product-Console") != "1"
             ):
                 return JSONResponse({"detail": "需要同源 Web Console 请求"}, status_code=403)
         raw_length = request.headers.get("Content-Length")
@@ -225,6 +241,10 @@ def create_app(settings=None, *, runtime_factory=Runtime):
             raise Problem(403, "需要管理员权限")
         return account
 
+    def authorize_trusted_network_customizations(request: Request):
+        if uses_console_session(request):
+            admin(user(request))
+
     def authorize_customizations(
         request: Request,
         credentials: HTTPAuthorizationCredentials | None = Depends(MANAGEMENT_BEARER),
@@ -247,7 +267,14 @@ def create_app(settings=None, *, runtime_factory=Runtime):
             )
 
     customizations = APIRouter(
-        tags=["Agent customizations"], dependencies=[Depends(authorize_customizations)]
+        tags=["Agent customizations"],
+        dependencies=[
+            Depends(
+                authorize_trusted_network_customizations
+                if trusted_network_customizations
+                else authorize_customizations
+            )
+        ],
     )
 
     def owner(account):
@@ -280,6 +307,7 @@ def create_app(settings=None, *, runtime_factory=Runtime):
 
     @app.get("/", include_in_schema=False)
     @app.get("/admin", include_in_schema=False)
+    @app.get("/web_console", include_in_schema=False)
     def console():
         return FileResponse(
             ROOT / "web/index.html",
@@ -620,27 +648,36 @@ def create_app(settings=None, *, runtime_factory=Runtime):
         }
 
     @app.put("/api/admin/skills/{name}/text")
-    async def edit_skill(name: str, body: Text, _=Depends(admin)):
+    async def edit_skill(name: str, body: Text, create_only: bool = False, _=Depends(admin)):
         path = skill_path(name)
+        try:
+            validate_skill(body.text, name)
+        except ValueError as error:
+            raise Problem(422, str(error)) from None
         async with assets_lock:
-            with tempfile.TemporaryDirectory(dir=assets.skills, prefix=".edit-") as directory:
-                tmp = Path(directory)
-                draft = tmp / "SKILL.md"
-                draft.write_text(body.text)
-                try:
-                    skill_description(draft, name)
-                except Exception:
-                    raise Problem(422, "SKILL.md 需要匹配的 name 和有效的 description") from None
-                if not path.exists():
-                    tmp.rename(path)
-                else:
-                    atomic_write(path / "SKILL.md", body.text.encode())
+            if path.exists():
+                if create_only:
+                    raise Problem(409, f"技能「{name}」已存在，请从列表打开已有技能进行编辑")
+                atomic_write(path / "SKILL.md", body.text.encode("utf-8"))
+            else:
+                with tempfile.TemporaryDirectory(dir=assets.skills, prefix=".edit-") as directory:
+                    draft = Path(directory)
+                    (draft / "SKILL.md").write_bytes(body.text.encode("utf-8"))
+                    draft.rename(path)
         return customization_changed()
+
+    @app.post("/api/admin/skills", response_model=SkillImportStatus, dependencies=[Depends(admin)])
+    async def import_skill(file: UploadFile = File(...), replace: bool = Form(False)):
+        return await save_skill_package(file, replace=replace)
 
     @app.put("/api/admin/skills/{name}", dependencies=[Depends(admin)])
     @customizations.put("/skills/{name}", response_model=CustomizationStatus)
     async def put_skill(name: str, file: UploadFile = File(...)):
-        path = skill_path(name)
+        skill_path(name)
+        result = await save_skill_package(file, name, replace=True)
+        return {"restart_required": result["restart_required"]}
+
+    async def save_skill_package(file: UploadFile, name: str | None = None, *, replace: bool):
         raw = await file.read(MAX_SKILL_BYTES + 1)
         if len(raw) > MAX_SKILL_BYTES:
             raise Problem(413, "技能包最大 64 MiB")
@@ -650,11 +687,20 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                 draft = work / "new"
                 draft.mkdir()
                 try:
-                    await asyncio.to_thread(extract_skill, io.BytesIO(raw), draft, name)
-                except (ValueError, zipfile.BadZipFile, OSError):
-                    raise Problem(422, "技能 ZIP 或 SKILL.md 无效") from None
+                    skill_name = await asyncio.to_thread(
+                        extract_skill, io.BytesIO(raw), draft, name
+                    )
+                except ValueError as error:
+                    raise Problem(422, str(error)) from None
+                path = skill_path(skill_name)
+                exists = path.exists()
+                if exists and not replace:
+                    return JSONResponse(
+                        {"detail": f"技能「{skill_name}」已存在", "name": skill_name},
+                        status_code=409,
+                    )
                 backup = work / "old"
-                if path.exists():
+                if exists:
                     path.rename(backup)
                 try:
                     draft.rename(path)
@@ -662,7 +708,7 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                     if backup.exists():
                         backup.rename(path)
                     raise
-        return customization_changed()
+        return {**customization_changed(), "name": skill_name, "replaced": exists}
 
     @app.delete("/api/admin/skills/{name}", dependencies=[Depends(admin)])
     @customizations.delete("/skills/{name}", response_model=CustomizationStatus)

@@ -2,7 +2,7 @@
 
 员工上传产品定义、规格表或说明书，在聊天中选择要生成的内容。产品详情页交付可预览及离线打开的 HTML，运营与客服培训资料交付可编辑的 Word。两者均提供 Markdown 源稿，使用源图时额外提供带图片的 Markdown ZIP。会话可继续补充资料、修订和下载历史版本。
 
-同一个 Deep Agents 流程支持 Web Console、A2A 1.0 和可选的飞书私聊。A2A 可以注册到现有 Nacos 3.3 Agent 目录。
+同一个 Deep Agents 流程支持 Web Console、A2A 1.0 和可选的飞书私聊与群聊。A2A 可以注册到现有 Nacos 3.3 Agent 目录。
 
 ## 本地启动
 
@@ -24,7 +24,7 @@ uv run product-agent serve
 ## 文档与管理
 
 - 输入支持 PDF（含扫描页）、DOC/DOCX、XLS/XLSX、TXT、Markdown、CSV、PNG 与 JPEG。单文件最大 25 MiB，每批最多 10 份，每个会话最多 50 份。使用本地基础解析时，PDF 最多 150 页，Excel 最多 25 个工作表，每个工作表最多解析 1,000 行、60 列。超预算或部分解析会显示结果和原因，用户可决定是否使用已解析资料继续。
-- 管理页可查看、新建和在线编辑 `SKILL.md`，或上传带脚本与素材的完整 skill ZIP。ZIP 可从根目录提供 `SKILL.md`，也可包含同名顶层目录。容器中的 skill 文件位于 `/workspace/skills/<name>/`，脚本可通过 `python` 或 `bash` 执行。额外系统依赖应加入沙箱镜像。
+- 管理页可查看、新建和在线编辑 `SKILL.md`，或上传带脚本与素材的完整 skill ZIP。系统从包内 `SKILL.md` 的 `name` 读取技能名称。ZIP 可从根目录提供 `SKILL.md`，也可包含同名顶层目录。同名时，确认替换会用新包覆盖整个技能目录，旧包中未包含在新包里的脚本和素材会被移除。在线编辑只更新 `SKILL.md`。容器中的 skill 文件位于 `/workspace/skills/<name>/`，脚本可通过 `python` 或 `bash` 执行。额外系统依赖应加入沙箱镜像。
 - 管理页可编辑 `instructions.md`、MCP TOML、模型 ID、Base URL 和只写 API key。全部设置持久化到 `data/config`，与技能改动一样在下次启动时加载。MCP 独立启用，配置 Streamable HTTP URL、允许使用的工具及可选请求头环境变量。服务器连接失败时在管理页显示，其他 MCP 或基本功能可继续使用。
 - 管理员保存改动后，可在「管理配置 → 应用重启」确认重启，并查看服务恢复状态。由 systemd 用户服务托管时，在服务器环境中将 `PRODUCT_AGENT_RESTART_UNIT` 设为本应用的单元名称，例如 `product-content-agent.service`。页面会显示对应的 `systemctl --user restart product-content-agent.service` 命令。未设置该变量时，由部署方手动重启。
 - 资料会经已配置的模型提供商处理。MCP 工具按配置享有网络访问，由部署方管理工具权限和用途。模型及 MCP 凭据由服务端读取，Docker 沙箱仅获得执行所需资料。
@@ -32,7 +32,9 @@ uv run product-agent serve
 - 沙箱默认空闲 10 分钟自动停止，停止 3 天后自动删除容器及其工作卷。维护每 30 秒扫描一次，正在运行任务的会话受保护。保留时间可通过 `PRODUCT_AGENT_SANDBOX_RETENTION_SECONDS` 调整，设为 0 保留停止后的卷。卷回收不影响宿主保存的资料和历史成品，下次打开任务会按需重建沙箱并重新挂载所需资料。每个部署使用独立的 `PRODUCT_AGENT_SANDBOX_PREFIX`。
 - 备份时先停止服务，保存 `PRODUCT_AGENT_DATA_DIR` 和宿主配置。数据目录含原件、解析素材、成品、会话、检查点与管理配置。需要保留旧会话在 graph 中的归档上下文时，同时保留以 `PRODUCT_AGENT_SANDBOX_PREFIX` 命名的 Docker 卷。归档操作保留历史文件。宿主资料保留与清理由部署方按企业要求安排。
 
-外部管理台通过自身后端调用统一的自定义配置接口，见 [Swagger](http://127.0.0.1:8780/docs) 中的 **Agent customizations**。部署时配置至少 32 个字符的 `PRODUCT_AGENT_CUSTOMIZATIONS_TOKEN`，请求携带 `Authorization: Bearer <token>`。该凭据只适用于自定义配置接口。内置管理台使用管理员会话 Cookie，登录及写请求携带 `X-Product-Console: 1`。
+中央管理门户从 Nacos 中实例的 A2A 运行地址取得源地址，并读取同源的 `/openapi.json` 来生成操作表单。实例同源提供 `/docs`（Swagger UI）和 `/web_console`（应用控制台）。在门户私有配置的 `web_apis` 中授权该实例的源地址，例如 `http://192.168.60.110:8780`，即可从实例行打开 Web API。
+
+外部客户端调用 Swagger 中 **Agent customizations** 分组的接口时，使用 `Authorization: Bearer <token>`。部署方通过 `PRODUCT_AGENT_CUSTOMIZATIONS_TOKEN` 配置至少 32 个字符的令牌。若实例仅能由可信客户端访问，且门户已核验管理员权限，可在未配置令牌时设置 `PRODUCT_AGENT_CUSTOMIZATIONS_ALLOW_UNAUTHENTICATED=true`，允许门户直接调用。内置管理台使用管理员会话 Cookie，登录及写请求携带 `X-Product-Console: 1`。
 
 | 方法和路径 | 请求或返回内容 |
 | --- | --- |
@@ -44,7 +46,7 @@ uv run product-agent serve
 | `DELETE /api/customizations/prompt` 或 `DELETE /api/customizations/mcp` | 清空指令或 MCP 配置 |
 | `DELETE /api/customizations/skills/{name}` | 删除自定义技能 |
 
-`/admin/customizations` 也可使用相同的子路径、请求格式和管理员认证。写入后可通过管理台重启。各 Agent 按自己的运行时校验模型和 MCP 配置。此应用支持 Streamable HTTP，并要求设置 `include_tools`。
+`/admin/customizations` 也接受相同的子路径和请求格式。写入后可通过管理台重启。各实例使用各自的 `PRODUCT_AGENT_DATA_DIR` 存储可写配置。此应用支持 Streamable HTTP，并要求设置 `include_tools`。
 
 MCP 配置示例
 
@@ -84,9 +86,9 @@ jq -n --arg id "$FILE_ID" '{
 
 在 `TASK_STATE_INPUT_REQUIRED` 时，把返回的 `result.task.id` 和 `result.task.contextId` 放在下一条 `message.taskId` 和 `message.contextId`；保持相同令牌，换一个 `messageId`，文本填写「产品详情页」或「培训资料」。也可在附件元数据直接给出 `kind: "detail"` 或 `kind: "training"`。部分资料解析失败时，确认使用已解析资料可设置 `acceptPartial: true`。`TASK_STATE_COMPLETED` 返回成品的 `artifacts[].parts[].url`，下载使用同一 Bearer 令牌。可用 `GetTask` 查询任务，或使用 A2A 的流式及非阻塞模式。
 
-启用 Nacos 时配置 `PRODUCT_AGENT_A2A_URL`、`PRODUCT_AGENT_NACOS_URL`、命名空间、注册账号及密码。使用不同于原 Design Agent 的 Agent 名称（默认 `product-content-agent`），可达的 `A2A_URL` 由调用方访问。定义、实例、心跳和正常注销由应用维护。修改已发布的 Card 时提高 `PRODUCT_AGENT_A2A_VERSION`。
+启用 Nacos 时配置 `PRODUCT_AGENT_A2A_URL`、`PRODUCT_AGENT_NACOS_URL`、命名空间、注册账号及密码。`PRODUCT_AGENT_A2A_NAME` 默认为 `product-listing-and-staff-training-agent`，对应的 Nacos 运行时服务名为 `rad-product-listing-and-staff-training-agent-a2a`。调用方须能访问 `A2A_URL`。定义、实例、心跳和正常注销由应用维护。修改已发布的 Card 时提高 `PRODUCT_AGENT_A2A_VERSION`。
 
-## 飞书私聊
+## 飞书私聊与群聊
 
 在本机 `.env` 设置 `PRODUCT_AGENT_FEISHU_APP_ID` 和 `PRODUCT_AGENT_FEISHU_APP_SECRET` 后启动服务。应用由飞书官方 SDK 主动连接飞书，使用 `GET /health` 的 `feishu.connected` 检查连接。如果需要限定租户，可设置 `PRODUCT_AGENT_FEISHU_TENANT_KEY`。
 
@@ -94,7 +96,9 @@ jq -n --arg id "$FILE_ID" '{
 
 在私聊单独发送 `/new`，后续消息和上传会进入新会话。原会话的资料和产出保留，已提交的任务会继续执行，完成后仍通过原私聊发送结果。
 
-机器人会在收到私聊消息或附件时添加「已收」表情。要启用表情，请开通 `im:message.reactions:write_only`。如果表情发送失败，普通消息和文件上传会收到文字确认。调用模型后，回复会附上本次输入、输出和缓存命中的 token 数。使用官方 DeepSeek Flash 接口时，费用按官方闲时与高峰价显示人民币估算区间。
+群聊还需为应用开通「接收群聊中 @ 机器人消息事件」（`im:message.group_at_msg:readonly`），发布版本后将机器人加入群。在群里 @ 机器人并带上文字或资料，机器人会在该消息的话题内回复和交付文件。每个话题使用独立于私聊和其他话题的会话。在群里发一条新消息并 @ 机器人即可开启新话题。只有群聊 @ 权限时，飞书可能只推送带 @ 的消息。可在同一话题中继续 @ 机器人，或在含 @ 的富文本消息里附上资料。若应用另有接收群消息的权限，已开启话题内的后续消息也可以直接处理。
+
+机器人会为收到的消息或附件添加「已收」表情。要启用表情，请开通 `im:message.reactions:write_only`。如果表情发送失败，普通消息和文件上传会收到文字确认。调用模型后，回复会附上本次输入、输出和缓存命中的 token 数。使用官方 DeepSeek Flash 接口时，费用按官方闲时与高峰价显示人民币估算区间。
 
 ## 验证
 
