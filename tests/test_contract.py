@@ -918,3 +918,179 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
                 adapter.client.close()
 
     run(scenario)
+
+
+def test_preprocessor_preserves_files_with_colliding_archive_roots():
+    from product_agent.preprocessor import group_items, input_paths
+
+    rows = [
+        {"id": "a" * 32, "name": "Specs.pdf.zip", "ext": ".zip"},
+        {"id": "b" * 32, "name": "specs.pdf", "ext": ".pdf"},
+        {"id": "c" * 32, "name": "overview.md", "ext": ".md"},
+    ]
+    archive, standalone, overview = (
+        f"{rows[0]['id']}/Specs.pdf.zip",
+        f"{rows[1]['id']}/specs.pdf",
+        "overview.md",
+    )
+    paths = input_paths(rows)
+    assert paths == dict(zip((archive, standalone, overview), rows, strict=True))
+    child = f"{archive[:-4]}/dimensions.pdf"
+    items = {path: {"path": path, "state": "ready"} for path in (child, standalone, overview)}
+    assert group_items(paths, items, set()) == {
+        archive: [items[child]],
+        standalone: [items[standalone]],
+        overview: [items[overview]],
+    }
+
+
+@pytest.mark.parametrize(
+    ("state", "chat_type", "use_zip"),
+    [("partial", "group", False), ("failed", "p2p", False), ("partial", "p2p", True)],
+)
+def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type, use_zip):
+    import json
+
+    from httpx import MockTransport, Response
+
+    from product_agent import preprocessor
+    from product_agent.feishu import Feishu
+
+    job = "a" * 32
+    endpoint = f"/api/v1/jobs/{job}"
+    uploads = {}
+    downloads = []
+    names = ("产品方案.pptx", "损坏的手册.docx")
+    paths = names
+    inputs = {name: name.encode() for name in names}
+    if use_zip:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, content in inputs.items():
+                archive.writestr(f"资料/{name}", content)
+        inputs = {"产品.zip": buffer.getvalue()}
+        paths = tuple(f"产品/资料/{name}" for name in names)
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("wiki-index.md", "# 资料索引")
+        archive.writestr(f"{paths[0]}.brief.md", "方案摘要")
+        archive.writestr(f"{paths[0]}.export.md", "# 方案正文")
+
+    def api(request):
+        assert request.headers["Authorization"] == "Bearer fixture-preprocessor"
+        path = request.url.path
+        if path == "/api/v1/jobs":
+            return Response(201, json={"id": job})
+        if path == f"{endpoint}/files":
+            assert request.headers["Content-Type"] == "application/octet-stream"
+            uploads[request.url.params["path"]] = request.content
+            return Response(201)
+        if path == f"{endpoint}/commit":
+            assert uploads == inputs
+            return Response(202)
+        if path == endpoint:
+            return Response(200, json={"state": state, "download_ready": True})
+        if path == f"{endpoint}/items":
+            rows = [{"path": path, "state": "failed", "stage": "parse"} for path in paths]
+            if state == "partial":
+                rows[0]["state"] = "ready"
+            return Response(200, json=rows)
+        assert path == f"{endpoint}/download"
+        downloads.append(path)
+        return Response(200, content=archive_bytes.getvalue())
+
+    monkeypatch.setattr(
+        preprocessor.httpx,
+        "AsyncClient",
+        lambda **kw: AsyncClient(transport=MockTransport(api), **kw),
+    )
+
+    class FeishuClient:
+        def __init__(self):
+            self.replies = []
+            self.outputs = {}
+
+        def react(self, _mid):
+            pass
+
+        def download(self, _mid, key, _kind):
+            return list(inputs.values())[int(key[-1])]
+
+        def send(self, chat, root, kind, content, **_kwargs):
+            assert chat == "chat_fixture"
+            assert root == ("msg_assess" if chat_type == "group" else "dm")
+            self.replies.append((kind, content))
+
+        def upload(self, name, content):
+            self.outputs[name] = content
+            return f"output_{len(self.outputs)}"
+
+    async def scenario():
+        settings = Settings(
+            data_dir=tmp_path,
+            feishu_app_id=None,
+            feishu_app_secret=None,
+            preprocessor_api_url="http://preprocessor",
+            preprocessor_api_key="fixture-preprocessor",
+        )
+        app = create_app(settings, runtime_factory=FixtureRuntime)
+        async with app.router.lifespan_context(app):
+            surface = Feishu(
+                Settings(feishu_app_id="cli_test", feishu_app_secret="fixture"), app.state.service
+            )
+            surface.client.close()
+            surface.client = FeishuClient()
+            surface.bot_open_id = "ou_bot"
+            await surface.handle(
+                {
+                    "header": {"app_id": "cli_test", "tenant_key": "tenant_fixture"},
+                    "event": {
+                        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_fixture"}},
+                        "message": {
+                            "chat_id": "chat_fixture",
+                            "chat_type": chat_type,
+                            "message_id": "msg_assess",
+                            "message_type": "post",
+                            "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}],
+                            "content": json.dumps(
+                                {
+                                    "content": [
+                                        [
+                                            {
+                                                "tag": "text",
+                                                "text": "请分析这些文件，看能否形成一个产品",
+                                            }
+                                        ]
+                                    ],
+                                    "files": [
+                                        {"file_name": name, "file_key": f"fixture_{i}"}
+                                        for i, name in enumerate(inputs)
+                                    ],
+                                }
+                            ),
+                        },
+                    },
+                }
+            )
+            assert uploads == inputs
+            replies = [
+                content["text"] for kind, content in surface.client.replies if kind == "text"
+            ]
+            failure = (
+                "产品.zip：压缩包内 1 个文件处理失败" if use_zip else "损坏的手册.docx：解析失败"
+            )
+            assert failure in replies[-1]
+            if state == "failed":
+                assert (
+                    not downloads and not surface.client.outputs and not app.state.runtime.requests
+                )
+                return
+            assert len(downloads) == 1
+            bundle = app.state.service.normalized / "prepared" / job
+            assert (bundle / "wiki-index.md").is_file()
+            assert (bundle / f"{paths[0]}.export.md").read_text() == "# 方案正文"
+            kind, prompt, ready = app.state.runtime.requests[0]
+            assert kind == "assessment" and len(ready) == 1 and failure in prompt
+            assert set(surface.client.outputs) == {"产品分析报告.html", "产品分析报告.md"}
+
+    run(scenario)

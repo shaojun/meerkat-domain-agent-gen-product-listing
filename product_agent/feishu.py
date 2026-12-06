@@ -74,6 +74,24 @@ def message_content(kind, body):
     return "\n".join(lines).strip(), list(dict.fromkeys(attachments))
 
 
+def requested_output(text):
+    kind = selection(text)
+    if kind:
+        return kind
+    named = set(re.findall(r"(?:生成|制作|撰写|输出)\s*(产品详情页|培训资料)", text))
+    if len(named) == 1:
+        return selection(named.pop())
+    if re.search(
+        r"分析.*(?:资料|文件|产品|内容)|能否形成.*产品|产品.{0,8}(?:分析|评估|可行性|报告)"
+        r"|\bproduct (?:assessment|analysis|feasibility|report)\b"
+        r"|\banaly[sz]e\b.*\b(?:files|documents)\b.*\bproduct\b",
+        text,
+        re.S | re.I,
+    ):
+        return "assessment"
+    return None
+
+
 class Feishu:
     def __init__(self, settings, service):
         self.settings, self.service = settings, service
@@ -255,13 +273,17 @@ class Feishu:
                         if resource_type == "image" and raw.startswith(b"\xff\xd8"):
                             name = "飞书图片.jpg"
                         entries.append((name, raw))
-                    store.add_sources(owner, entries, sid)
+                    store.add_sources(
+                        owner, entries, sid, preprocess=self.service.preprocessor is not None
+                    )
                 usage = UsageMetadataCallbackHandler()
+                output = requested_output(text)
                 rid = self.service.submit(
                     owner,
                     sid,
                     text,
-                    input_only=bool(attachments) and not selection(text),
+                    kind=output,
+                    input_only=bool(attachments) and output is None,
                     callbacks=(usage,),
                 )
                 result = await self.service.wait(rid)

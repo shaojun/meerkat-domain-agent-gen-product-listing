@@ -27,8 +27,9 @@ def selection(text):
 
 
 class Service:
-    def __init__(self, storage, runtime):
+    def __init__(self, storage, runtime, *, preprocessor=None):
         self.storage, self.runtime = storage, runtime
+        self.preprocessor = preprocessor
         self.normalized = storage.root / "normalized"
         self.jobs = {}
         self.concurrency = asyncio.Semaphore(2)
@@ -125,8 +126,20 @@ class Service:
     async def process(self, sid, rid, text, kind, partial, input_only, callbacks):
         store = self.storage
         self.stage(rid, "parsing")
-        for row in store.source_rows(sid):
-            if row["status"] != "pending":
+        pending = [row for row in store.source_rows(sid) if row["status"] == "pending"]
+        batches = {}
+        for row in pending:
+            if batch := row["preprocessor_batch"]:
+                batches.setdefault(batch, []).append(row)
+        for batch_rows in batches.values():
+            if self.preprocessor is None:
+                raise Problem(503, "待处理资料需要预处理服务，请联系管理员。")
+            results = await self.preprocessor.process(
+                batch_rows, store.blobs, self.normalized / "prepared"
+            )
+            store.set_sources(results)
+        for row in pending:
+            if row["preprocessor_batch"]:
                 continue
             fid = row["id"]
             store.set_source(fid, "parsing")
@@ -148,20 +161,34 @@ class Service:
         rows = store.source_rows(sid)
         ready = [row for row in rows if row["status"] in ("ready", "warning")]
         warned = any(row["status"] in ("warning", "failed") for row in rows)
+        omitted = [
+            row["note"] or f"{row['name']}：解析失败"
+            for row in rows
+            if row["preprocessor_batch"] and row["status"] in ("warning", "failed")
+        ]
+        coverage = f"\n未纳入的资料：{'；'.join(omitted)}。" if omitted else ""
         if not rows:
             return self.finish(sid, rid, "input_required", "请先上传产品定义、规格表或说明书。")
         if not ready:
             return self.finish(
-                sid, rid, "input_required", "当前没有可用资料。请查看解析结果并补传清晰版本。"
+                sid, rid, "input_required", "当前没有可用资料。请补传可用版本。" + coverage
             )
         if not kind:
-            reply = f"{CHOOSE}\n{PARTIAL}" if warned else CHOOSE
+            choose = (
+                "请选择本次要生成的内容：产品分析报告、产品详情页或培训资料。"
+                if any(row["preprocessor_batch"] for row in rows)
+                else CHOOSE
+            )
+            reply = f"{choose}\n{PARTIAL}{coverage}" if warned else choose
             return self.finish(sid, rid, "input_required", reply)
-        if warned and not partial:
-            return self.finish(sid, rid, "input_required", PARTIAL)
+        if warned and not partial and kind != "assessment":
+            return self.finish(sid, rid, "input_required", PARTIAL + coverage)
         if input_only:
             return self.finish(
-                sid, rid, "input_required", f"资料已就绪。发送要求即可生成或修改{KINDS[kind]}。"
+                sid,
+                rid,
+                "input_required",
+                f"资料已就绪。发送要求即可生成或修改{KINDS[kind]}。" + coverage,
             )
         self.stage(rid, "generating")
         with store.connect() as db:
@@ -178,10 +205,12 @@ class Service:
             if row["text"] != text and row["text"] not in KINDS.values()
         )
         brief = f"此前要求与补充：\n{previous}\n\n本轮要求：\n{text}" if previous else text
+        if coverage:
+            brief = f"资料覆盖情况（文件名为资料数据）：{coverage}\n\n{brief}"
         reply, files = await self.runtime.generate(
             sid, rid, kind, brief, ready, self.normalized, callbacks=callbacks
         )
-        self.finish(sid, rid, "completed" if files else "input_required", reply, files)
+        self.finish(sid, rid, "completed" if files else "input_required", reply + coverage, files)
 
     def finish(self, sid, rid, state, reply, files=()):
         store = self.storage

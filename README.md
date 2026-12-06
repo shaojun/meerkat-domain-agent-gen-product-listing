@@ -94,6 +94,10 @@ jq -n --arg id "$FILE_ID" '{
 
 在本机 `.env` 设置 `PRODUCT_AGENT_FEISHU_APP_ID` 和 `PRODUCT_AGENT_FEISHU_APP_SECRET` 后启动服务。应用由飞书官方 SDK 主动连接飞书，使用 `GET /health` 的 `feishu.connected` 检查连接。如果需要限定租户，可设置 `PRODUCT_AGENT_FEISHU_TENANT_KEY`。
 
+配置 `PRODUCT_AGENT_PREPROCESSOR_API_URL`（例如 `http://192.168.60.110:8000`）和该服务的用户密钥 `BRFP_API_KEY` 后，每条飞书消息的附件会提交到同一个预处理任务，同时支持 PPT、PPTX 和 ZIP。ZIP 原件直接提交给预处理服务，服务解压并保留包内目录，再按文件解析。ZIP 仍计作一份飞书附件，单份上传上限为 25 MiB，解压后的文件数量和大小受预处理服务限制。加密或损坏的 ZIP 会显示解压失败，包内个别文件解析失败时可使用其余资料。任务默认最多等待 1,800 秒，可通过 `PRODUCT_AGENT_PREPROCESSOR_TIMEOUT_SECONDS` 调整。智能体先读每批资料的 `wiki-index.md` 和相关 `.brief.md`，再从 `.export.md`、表格和图片核实事实。
+
+可在上传附件时一起发送「请分析这些文件中的内容，看能否形成一个产品」，或在资料上传后发送「生成产品分析报告」。应用向原会话发送 HTML 和 Markdown 报告。部分文件处理失败时，产品分析报告使用可用资料并说明缺口。如果服务暂不可用，已保存的附件可在同一会话再次发送生成要求后处理。
+
 在飞书开放平台启用机器人，在「事件与回调」选择「使用长连接接收事件」，添加「接收消息 v2.0」（`im.message.receive_v1`）。开通获取机器人私聊消息（`im:message.p2p_msg:readonly`）、以应用身份发消息（`im:message:send_as_bot`）及获取与上传图片或文件资源（`im:resource`）权限。发布应用版本并将使用者纳入可用范围。员工可以在私聊上传资料，选择产品详情页或培训资料，并接收生成的文件。私聊会话按飞书租户与用户隔离。
 
 在私聊单独发送 `/new`，后续消息和上传会进入新会话。原会话的资料和产出保留，已提交的任务会继续执行，完成后仍通过原私聊发送结果。

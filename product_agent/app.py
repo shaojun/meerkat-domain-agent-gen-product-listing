@@ -35,6 +35,7 @@ from .config import (
 )
 from .feishu import Feishu
 from .nacos import NacosRegistry
+from .preprocessor import Preprocessor
 from .runtime import Runtime
 from .service import Service
 from .skill_upload import (
@@ -120,6 +121,8 @@ class CustomizationConfig(CustomizationStatus):
 
 def create_app(settings=None, *, runtime_factory=Runtime):
     settings = settings or Settings()
+    if settings.preprocessor_api_url and not settings.preprocessor_api_key:
+        raise ValueError("PRODUCT_AGENT_PREPROCESSOR_API_URL 需要 BRFP_API_KEY")
     store = Storage(settings.data_dir)
     assets = Assets(settings)
     feishu_settings = (
@@ -147,7 +150,8 @@ def create_app(settings=None, *, runtime_factory=Runtime):
                     AsyncSqliteSaver.from_conn_string(str(store.root / "checkpoints.sqlite"))
                 )
                 runtime = runtime_factory(settings, assets, checkpointer)
-                service = Service(store, runtime)
+                preprocessor = Preprocessor(settings) if settings.preprocessor_api_url else None
+                service = Service(store, runtime, preprocessor=preprocessor)
                 app.state.runtime, app.state.service = runtime, service
                 app.state.active_revision = assets.revision()
                 app.state.customizations_changed = False

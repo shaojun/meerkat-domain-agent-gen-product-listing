@@ -72,8 +72,15 @@ class Settings(BaseSettings):
     feishu_app_id: str | None = None
     feishu_app_secret: SecretStr | None = None
     feishu_tenant_key: str | None = None
+    preprocessor_api_url: str | None = None
+    preprocessor_api_key: SecretStr | None = Field(
+        default=None, validation_alias="BRFP_API_KEY", min_length=1
+    )
+    preprocessor_timeout_seconds: int = Field(default=1800, ge=1)
 
-    @field_validator("public_url", "a2a_url", "nacos_url", "mineru_url", mode="before")
+    @field_validator(
+        "public_url", "a2a_url", "nacos_url", "mineru_url", "preprocessor_api_url", mode="before"
+    )
     @classmethod
     def validate_origin(cls, value):
         return public_base(value) if value else None

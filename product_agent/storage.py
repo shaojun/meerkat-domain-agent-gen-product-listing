@@ -15,7 +15,8 @@ from .config import atomic_write
 MAX_UPLOAD = 25 * 1024**2
 MAX_FILES = 10
 EXTENSIONS = frozenset(".pdf .doc .docx .xls .xlsx .txt .md .csv .png .jpg .jpeg".split())
-KINDS = {"detail": "产品详情页", "training": "培训资料"}
+PREPROCESSOR_EXTENSIONS = EXTENSIONS | {".ppt", ".pptx", ".zip"}
+KINDS = {"detail": "产品详情页", "training": "培训资料", "assessment": "产品分析报告"}
 
 
 class Problem(Exception):
@@ -64,7 +65,7 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, session_id TEXT REFERENCES sessions(id),
                     name TEXT NOT NULL, ext TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-                    note TEXT, manifest TEXT, created REAL NOT NULL
+                    note TEXT, manifest TEXT, created REAL NOT NULL, preprocessor_batch TEXT
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -87,6 +88,11 @@ class Storage:
                 );
                 CREATE TABLE IF NOT EXISTS feishu_events (id TEXT PRIMARY KEY, created REAL NOT NULL);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "preprocessor_batch" not in {
+                row["name"] for row in db.execute("PRAGMA table_info(sources)")
+            }:
+                db.execute("ALTER TABLE sources ADD COLUMN preprocessor_batch TEXT")
 
     @contextmanager
     def connect(self):
@@ -213,8 +219,11 @@ class Storage:
     def add_source(self, owner, name, content, sid=None):
         return self.add_sources(owner, [(name, content)], sid)[0]
 
-    def add_sources(self, owner, entries, sid=None):
-        rows = [self.check_source(name, content) for name, content in entries]
+    def add_sources(self, owner, entries, sid=None, *, preprocess=False):
+        rows = [
+            self.check_source(name, content, preprocess=preprocess) for name, content in entries
+        ]
+        batch = rows[0][0] if preprocess and rows else None
         written = []
         try:
             with self.connect() as db:
@@ -236,9 +245,9 @@ class Storage:
                     atomic_write(self.blobs / fid, content)
                     written.append(fid)
                     db.execute(
-                        "INSERT INTO sources(id,owner,session_id,name,ext,created) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (fid, owner, sid, name, ext, time.time()),
+                        "INSERT INTO sources(id,owner,session_id,name,ext,created,preprocessor_batch) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (fid, owner, sid, name, ext, time.time(), batch),
                     )
         except Exception:
             for fid in written:
@@ -247,10 +256,11 @@ class Storage:
         return [{"id": fid, "name": name, "status": "pending"} for fid, name, _, _ in rows]
 
     @staticmethod
-    def check_source(name, content):
+    def check_source(name, content, *, preprocess=False):
         name = Path(name.replace("\\", "/")).name
         ext = Path(name).suffix.lower()
-        if ext not in EXTENSIONS or any(ord(c) < 32 for c in name) or len(name) > 200:
+        formats = PREPROCESSOR_EXTENSIONS if preprocess else EXTENSIONS
+        if ext not in formats or any(ord(c) < 32 for c in name) or len(name) > 200:
             raise Problem(415, "文件名或格式不受支持")
         if not 0 < len(content) <= MAX_UPLOAD:
             raise Problem(413, "单个文件须大于 0 字节且不超过 25 MiB")
@@ -266,10 +276,21 @@ class Storage:
             ]
 
     def set_source(self, fid, status, note=None, manifest=None):
+        self.set_sources([(fid, status, note, manifest)])
+
+    def set_sources(self, results):
         with self.connect() as db:
-            db.execute(
+            db.executemany(
                 "UPDATE sources SET status=?,note=?,manifest=? WHERE id=?",
-                (status, note, json.dumps(manifest, ensure_ascii=False) if manifest else None, fid),
+                [
+                    (
+                        status,
+                        note,
+                        json.dumps(manifest, ensure_ascii=False) if manifest else None,
+                        fid,
+                    )
+                    for fid, status, note, manifest in results
+                ],
             )
 
     def outputs(self, run_id):

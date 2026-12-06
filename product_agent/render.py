@@ -14,7 +14,10 @@ from .storage import Problem
 
 MAX_DRAFT = 768 * 1024
 MAX_OUTPUT = 29 * 1024**2
-IMAGE_PATH = re.compile(r"assets/[0-9a-f]{32}/[a-z0-9-]+\.(png|jpg|webp)")
+IMAGE_PATH = re.compile(
+    r"(?:assets/[0-9a-f]{32}/[a-z0-9-]+|"
+    r"prepared/[0-9a-f]{32}/_preprocessor/assets/[0-9a-f]{64}/[1-9][0-9]*)\.(png|jpe?g|webp)"
+)
 MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
 PAGE_CSS = """
 :root { color-scheme: light; color: #202620; background: #f6f6f0;
@@ -96,8 +99,9 @@ def deliver(kind, raw, assets, make_docx):
     if not markdown.strip() or not any(t.type == "heading_open" for t in MARKDOWN.parse(markdown)):
         raise Problem(422, "源稿缺少可用正文或章节，请重试。")
     figures = source_images(markdown, assets)
-    if kind == "detail":
-        name, media = "产品详情页.html", "text/html"
+    if kind in {"detail", "assessment"}:
+        name = "产品详情页.html" if kind == "detail" else "产品分析报告.html"
+        media = "text/html"
         rendered = render_page(markdown, figures)
     else:
         name = "运营与客服培训资料.docx"
