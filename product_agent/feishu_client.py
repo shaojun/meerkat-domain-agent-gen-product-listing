@@ -13,6 +13,7 @@ import httpx
 DOMAIN = "https://open.feishu.cn"
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+CARD_TIMEOUT = 5
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 
 
@@ -84,6 +85,19 @@ class FeishuClient:
         bot = body.get("bot") or {}
         return identifier(str(bot.get("open_id") or ""))
 
+    def quoted_file(self, message: str, chat: str) -> dict[str, Any] | None:
+        path = f"/open-apis/im/v1/messages/{identifier(message)}"
+        result = self.call("GET", path)
+        for item in (result.get("data") or {}).get("items") or []:
+            if (
+                item.get("message_id") == message
+                and item.get("chat_id") == chat
+                and item.get("msg_type") == "file"
+                and not item.get("deleted")
+            ):
+                return json.loads(item["body"]["content"])
+        return None
+
     def send(
         self, chat: str, root: str, kind: str, content: dict[str, Any], *, uuid: str = ""
     ) -> str:
@@ -93,10 +107,11 @@ class FeishuClient:
         }
         if uuid:
             fields["uuid"] = uuid
+        options = {"timeout": CARD_TIMEOUT} if kind == "interactive" else {}
         if root != "dm":
             fields["reply_in_thread"] = True
             path = f"/open-apis/im/v1/messages/{identifier(root)}/reply"
-            body = self.call("POST", path, json=fields)
+            body = self.call("POST", path, json=fields, **options)
         else:
             fields["receive_id"] = identifier(chat)
             body = self.call(
@@ -104,6 +119,7 @@ class FeishuClient:
                 "/open-apis/im/v1/messages",
                 params={"receive_id_type": "chat_id"},
                 json=fields,
+                **options,
             )
         message = (body.get("data") or {}).get("message_id")
         return identifier(str(message or ""))
@@ -128,6 +144,7 @@ class FeishuClient:
             "PATCH",
             f"/open-apis/im/v1/messages/{identifier(message)}",
             json={"content": json.dumps(card, ensure_ascii=False)},
+            timeout=CARD_TIMEOUT,
         )
 
     def download(self, message: str, key: str, kind: str) -> bytes:

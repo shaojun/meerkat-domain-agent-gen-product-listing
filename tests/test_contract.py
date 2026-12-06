@@ -40,7 +40,9 @@ class FixtureRuntime:
         (destination / "source.md").write_bytes(raw)
         return {"status": "ready", "warnings": [], "images": [], "pages": []}
 
-    async def generate(self, sid, rid, kind, text, rows, normalized, *, callbacks=()):
+    async def generate(
+        self, sid, rid, kind, text, rows, normalized, *, callbacks=(), progress=None
+    ):
         self.requests.append((kind, text, [r["id"] for r in rows]))
         generation = ChatGeneration(
             message=AIMessage(
@@ -685,7 +687,14 @@ def test_feishu_routes_private_upload_reply_and_deduplicates(tmp_path, file_kind
 
                 def send(self, chat, root, kind, content, **kwargs):
                     assert chat == "chat_fixture" and root == "dm"
+                    if kind == "interactive" and file_kind == "file":
+                        raise FeishuError("fixture_card_denied")
                     events.append((kind, content))
+                    return "om_progress"
+
+                def edit_card(self, mid, card):
+                    assert mid == "om_progress"
+                    events.append(("interactive", card))
 
                 def upload(self, name, content):
                     assert content
@@ -725,10 +734,12 @@ def test_feishu_routes_private_upload_reply_and_deduplicates(tmp_path, file_kind
             await adapter.handle(file)
             assert reactions == ["msg_first"]
             assert any("请选择" in content["text"] for kind, content in events if kind == "text")
+            cards = [content for kind, content in events if kind == "interactive"]
             if file_kind == "file":
-                assert "正在下载" in events[0][1]["text"]
+                assert not cards
             else:
-                assert len(events) == 1
+                assert "下载并保存 1 份附件" in cards[-1]["body"]["elements"][0]["content"]
+                assert "等待你的选择或补充资料" in cards[-1]["header"]["title"]["content"]
             assert "tokens" not in events[-1][1]["text"]
             with app.state.service.storage.connect() as db:
                 source = db.execute("SELECT name, status FROM sources").fetchone()
@@ -815,6 +826,7 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
         async with app.router.lifespan_context(app):
             settings = Settings(feishu_app_id="cli_test", feishu_app_secret="fixture-secret")
             sent = []
+            edits = []
             identity_checks = []
 
             def respond(request):
@@ -826,12 +838,43 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
                 if path.endswith("/bot/v3/info"):
                     identity_checks.append(path)
                     return Response(200, json={"code": 0, "bot": {"open_id": "ou_bot"}})
+                if request.method == "GET" and path.endswith("/messages/om_uploaded"):
+                    return Response(
+                        200,
+                        json={
+                            "code": 0,
+                            "data": {
+                                "items": [
+                                    {
+                                        "message_id": "om_uploaded",
+                                        "chat_id": "oc_group",
+                                        "msg_type": "file",
+                                        "body": {
+                                            "content": json.dumps(
+                                                {
+                                                    "file_name": "fixture.txt",
+                                                    "file_key": "file_quoted",
+                                                }
+                                            )
+                                        },
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                if path.endswith("/resources/file_quoted"):
+                    assert path.endswith("/om_uploaded/resources/file_quoted")
+                    return Response(200, content=b"quoted product specifications")
                 if path.endswith("/resources/file_fixture"):
                     return Response(200, content=b"product specifications")
                 if path.endswith("/reactions"):
                     return Response(200, json={"code": 1})
                 if path.endswith("/files"):
                     return Response(200, json={"code": 0, "data": {"file_key": "file_output"}})
+                if request.method == "PATCH":
+                    assert path.endswith("/messages/om_reply")
+                    edits.append(json.loads(json.loads(request.content)["content"]))
+                    return Response(200, json={"code": 0})
                 assert path.endswith(("/reply", "/messages"))
                 body = json.loads(request.content)
                 sent.append((path, body))
@@ -843,7 +886,7 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
                 "cli_test", "fixture-secret", transport=MockTransport(respond)
             )
 
-            def event(mid, kind, content, *, mention=None, root=None, direct=False):
+            def event(mid, kind, content, *, mention=None, root=None, parent=None, direct=False):
                 return {
                     "header": {"app_id": "cli_test", "tenant_key": "tenant_fixture"},
                     "event": {
@@ -853,6 +896,7 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
                             "chat_type": "group" if not direct else "p2p",
                             "message_id": mid,
                             "root_id": root,
+                            "parent_id": parent,
                             "message_type": kind,
                             "content": json.dumps(content),
                             "mentions": [{"key": "@_user_1", "id": {"open_id": mention}}]
@@ -905,15 +949,68 @@ def test_feishu_group_mention_routes_and_delivers_in_topic(tmp_path):
                     for path, body in sent
                 )
                 assert sum(body["msg_type"] == "file" for _, body in sent) == 2
+                assert "已发送 2 份成品" in edits[-1]["header"]["title"]["content"]
 
                 await adapter.handle(event("om_private", "text", {"text": "培训资料"}, direct=True))
                 assert sent[-1][1]["receive_id"] == "oc_dm"
                 assert "请先上传" in json.loads(sent[-1][1]["content"])["text"]
+                assert "@ 我" not in json.loads(sent[-1][1]["content"])["text"]
                 await adapter.handle(
                     event("om_new_topic", "text", {"text": "@_user_1 培训资料"}, mention="ou_bot")
                 )
                 assert sent[-1][0].endswith("/om_new_topic/reply")
                 assert "请先上传" in json.loads(sent[-1][1]["content"])["text"]
+
+                before = len(sent)
+                await adapter.handle(
+                    event(
+                        "om_uploaded",
+                        "file",
+                        {
+                            "file_name": "fixture.txt",
+                            "file_key": "file_quoted",
+                        },
+                    )
+                )
+                assert len(sent) == before
+                await adapter.handle(
+                    event(
+                        "om_quote",
+                        "text",
+                        {"text": "@_user_1 请处理附件"},
+                        mention="ou_bot",
+                        root="om_uploaded",
+                        parent="om_uploaded",
+                    )
+                )
+                reply = json.loads(sent[-1][1]["content"])["text"]
+                assert "请选择本次要生成的内容" in reply
+                assert "请在当前话题的回复框中 @ 我" in reply
+                await adapter.handle(
+                    event(
+                        "om_quote_choice",
+                        "text",
+                        {"text": "@_user_1 产品详情页"},
+                        mention="ou_bot",
+                        root="om_uploaded",
+                        parent="om_uploaded",
+                    )
+                )
+                assert sum(body["msg_type"] == "file" for _, body in sent[before:]) == 2
+                assert all(path.endswith("/om_uploaded/reply") for path, _ in sent[before:])
+                before = len(sent)
+                await adapter.handle(
+                    event(
+                        "om_quote_continue",
+                        "text",
+                        {"text": "@_user_1 开始写吧"},
+                        mention="ou_bot",
+                        root="om_uploaded",
+                        parent="om_uploaded",
+                    )
+                )
+                assert sum(body["msg_type"] == "file" for _, body in sent[before:]) == 2
+                assert "开始写吧" in app.state.runtime.requests[-1][1]
             finally:
                 adapter.client.close()
 
@@ -944,6 +1041,45 @@ def test_preprocessor_preserves_files_with_colliding_archive_roots():
     }
 
 
+def test_report_progress_tracks_sandbox_writing_and_rendering(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from product_agent.runtime import Runtime
+
+    async def scenario():
+        steps = []
+
+        def stage(*_args):
+            assert steps[-1][0] == "prepare"
+            return "/workspace/projects/run", {}, "资料索引"
+
+        async def write(*_args, **_kwargs):
+            assert steps[-1] == ("write", "读取资料、核对关键事实并撰写产品分析报告")
+            return {"messages": [AIMessage(content="报告已完成")]}
+
+        runtime = SimpleNamespace(
+            graph=SimpleNamespace(ainvoke=AsyncMock(side_effect=write)),
+            stage=stage,
+            runner=SimpleNamespace(get_file=lambda *_args, **_kwargs: MODEL.encode()),
+        )
+        _, outputs = await Runtime.generate(
+            runtime,
+            "session",
+            "run",
+            "assessment",
+            "",
+            [],
+            tmp_path,
+            progress=lambda phase, description: steps.append((phase, description)),
+        )
+        assert [phase for phase, _ in steps] == ["prepare", "write", "render"]
+        assert "HTML 和 Markdown" in steps[-1][1]
+        assert {name for name, _, _ in outputs} == {"产品分析报告.html", "产品分析报告.md"}
+
+    run(scenario)
+
+
 @pytest.mark.parametrize(
     ("state", "chat_type", "use_zip"),
     [("partial", "group", False), ("failed", "p2p", False), ("partial", "p2p", True)],
@@ -953,16 +1089,21 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
 
     from httpx import MockTransport, Response
 
-    from product_agent import preprocessor
+    from product_agent import feishu_progress, preprocessor
     from product_agent.feishu import Feishu
 
     job = "a" * 32
     endpoint = f"/api/v1/jobs/{job}"
     uploads = {}
     downloads = []
+    polling = asyncio.Event()
+    release = asyncio.Event()
+    parsing_card = asyncio.Event()
+    loop = None
     names = ("产品方案.pptx", "损坏的手册.docx")
     paths = names
     inputs = {name: name.encode() for name in names}
+    quoted_zip = chat_type == "group" and use_zip
     if use_zip:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
@@ -976,7 +1117,7 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
         archive.writestr(f"{paths[0]}.brief.md", "方案摘要")
         archive.writestr(f"{paths[0]}.export.md", "# 方案正文")
 
-    def api(request):
+    async def api(request):
         assert request.headers["Authorization"] == "Bearer fixture-preprocessor"
         path = request.url.path
         if path == "/api/v1/jobs":
@@ -989,6 +1130,8 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
             assert uploads == inputs
             return Response(202)
         if path == endpoint:
+            polling.set()
+            await release.wait()
             return Response(200, json={"state": state, "download_ready": True})
         if path == f"{endpoint}/items":
             rows = [{"path": path, "state": "failed", "stage": "parse"} for path in paths]
@@ -1004,28 +1147,49 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
         "AsyncClient",
         lambda **kw: AsyncClient(transport=MockTransport(api), **kw),
     )
+    monkeypatch.setattr(feishu_progress, "MIN_UPDATE_SECONDS", 0)
 
     class FeishuClient:
         def __init__(self):
             self.replies = []
             self.outputs = {}
+            self.cards = []
 
         def react(self, _mid):
             pass
 
-        def download(self, _mid, key, _kind):
+        def quoted_file(self, mid, chat):
+            assert quoted_zip and mid == "msg_upload" and chat == "chat_fixture"
+            return {"file_name": "产品.zip", "file_key": "fixture_0"}
+
+        def download(self, mid, key, _kind):
+            assert mid == ("msg_upload" if quoted_zip else "msg_assess")
             return list(inputs.values())[int(key[-1])]
 
         def send(self, chat, root, kind, content, **_kwargs):
             assert chat == "chat_fixture"
-            assert root == ("msg_assess" if chat_type == "group" else "dm")
+            assert root == (
+                "msg_upload" if quoted_zip else "msg_assess" if chat_type == "group" else "dm"
+            )
             self.replies.append((kind, content))
+            if kind == "interactive":
+                self.edit_card("om_progress", content)
+                return "om_progress"
+
+        def edit_card(self, message, card):
+            assert message == "om_progress"
+            self.cards.append(card)
+            steps = card["body"]["elements"][0]["content"]
+            if "⏳ 等待预处理服务" in steps:
+                loop.call_soon_threadsafe(parsing_card.set)
 
         def upload(self, name, content):
             self.outputs[name] = content
             return f"output_{len(self.outputs)}"
 
     async def scenario():
+        nonlocal loop
+        loop = asyncio.get_running_loop()
         settings = Settings(
             data_dir=tmp_path,
             feishu_app_id=None,
@@ -1041,37 +1205,53 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
             surface.client.close()
             surface.client = FeishuClient()
             surface.bot_open_id = "ou_bot"
-            await surface.handle(
-                {
-                    "header": {"app_id": "cli_test", "tenant_key": "tenant_fixture"},
-                    "event": {
-                        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_fixture"}},
-                        "message": {
-                            "chat_id": "chat_fixture",
-                            "chat_type": chat_type,
-                            "message_id": "msg_assess",
-                            "message_type": "post",
-                            "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}],
-                            "content": json.dumps(
-                                {
-                                    "content": [
-                                        [
-                                            {
-                                                "tag": "text",
-                                                "text": "请分析这些文件，看能否形成一个产品",
-                                            }
-                                        ]
-                                    ],
-                                    "files": [
-                                        {"file_name": name, "file_key": f"fixture_{i}"}
-                                        for i, name in enumerate(inputs)
-                                    ],
-                                }
-                            ),
+            turn = asyncio.create_task(
+                surface.handle(
+                    {
+                        "header": {"app_id": "cli_test", "tenant_key": "tenant_fixture"},
+                        "event": {
+                            "sender": {
+                                "sender_type": "user",
+                                "sender_id": {"open_id": "ou_fixture"},
+                            },
+                            "message": {
+                                "chat_id": "chat_fixture",
+                                "chat_type": chat_type,
+                                "message_id": "msg_assess",
+                                "root_id": "msg_upload" if quoted_zip else None,
+                                "parent_id": "msg_upload" if quoted_zip else None,
+                                "message_type": "text" if quoted_zip else "post",
+                                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}],
+                                "content": json.dumps(
+                                    {"text": "@_user_1 请分析这些文件，看能否形成一个产品"}
+                                    if quoted_zip
+                                    else {
+                                        "content": [
+                                            [
+                                                {
+                                                    "tag": "text",
+                                                    "text": "请分析这些文件，看能否形成一个产品",
+                                                }
+                                            ]
+                                        ],
+                                        "files": [
+                                            {"file_name": name, "file_key": f"fixture_{i}"}
+                                            for i, name in enumerate(inputs)
+                                        ],
+                                    }
+                                ),
+                            },
                         },
-                    },
-                }
+                    }
+                )
             )
+            try:
+                await asyncio.wait_for(polling.wait(), 5)
+                await asyncio.wait_for(parsing_card.wait(), 5)
+                assert not turn.done() and not surface.client.outputs
+            finally:
+                release.set()
+                await turn
             assert uploads == inputs
             replies = [
                 content["text"] for kind, content in surface.client.replies if kind == "text"
@@ -1080,11 +1260,20 @@ def test_feishu_preprocessed_assessment(tmp_path, monkeypatch, state, chat_type,
                 "产品.zip：压缩包内 1 个文件处理失败" if use_zip else "损坏的手册.docx：解析失败"
             )
             assert failure in replies[-1]
+            card = surface.client.cards[-1]
+            steps = card["body"]["elements"][0]["content"]
+            download_step = "从飞书下载并核对" if quoted_zip else "从飞书下载并保存"
+            assert download_step in steps and "提交给资料预处理服务" in steps
+            assert "份附件有解析缺失" in steps
             if state == "failed":
                 assert (
                     not downloads and not surface.client.outputs and not app.state.runtime.requests
                 )
+                assert "等待你的选择或补充资料" in card["header"]["title"]["content"]
+                assert "发送" not in steps
                 return
+            assert "下载并核验 1 个文件" in steps and "发送 2 份成品文件" in steps
+            assert "已发送 2 份成品" in card["header"]["title"]["content"]
             assert len(downloads) == 1
             bundle = app.state.service.normalized / "prepared" / job
             assert (bundle / "wiki-index.md").is_file()

@@ -45,6 +45,7 @@ class Service:
         input_only=False,
         retry=False,
         callbacks=(),
+        progress=None,
     ):
         store = self.storage
         rid = new_id()
@@ -104,7 +105,9 @@ class Service:
             db.execute(
                 "UPDATE sessions SET kind=?,title=?,updated=? WHERE id=?", (kind, title, now, sid)
             )
-        task = asyncio.create_task(self.work(sid, rid, text, kind, partial, input_only, callbacks))
+        task = asyncio.create_task(
+            self.work(sid, rid, text, kind, partial, input_only, callbacks, progress)
+        )
         self.jobs[rid] = (sid, task)
         task.add_done_callback(lambda _: self.jobs.pop(rid, None))
         return rid
@@ -113,19 +116,23 @@ class Service:
         with self.storage.connect() as db:
             db.execute("UPDATE runs SET stage=? WHERE id=?", (status, rid))
 
-    async def work(self, sid, rid, text, kind, partial, input_only, callbacks):
+    async def work(self, sid, rid, text, kind, partial, input_only, callbacks, progress):
         try:
+            if progress and self.concurrency.locked():
+                progress("queue", "等待处理空位，轮到本任务后会自动开始")
             async with self.concurrency:
-                await self.process(sid, rid, text, kind, partial, input_only, callbacks)
+                await self.process(sid, rid, text, kind, partial, input_only, callbacks, progress)
         except Problem as error:
             self.finish(sid, rid, "failed", error.message)
         except Exception as error:
             LOGGER.warning("Run %s failed (%s)", rid, type(error).__name__)
             self.finish(sid, rid, "failed", "处理失败，请重试。持续失败时请联系管理员。")
 
-    async def process(self, sid, rid, text, kind, partial, input_only, callbacks):
+    async def process(self, sid, rid, text, kind, partial, input_only, callbacks, progress):
         store = self.storage
         self.stage(rid, "parsing")
+        if progress:
+            progress("sources", "检查会话资料，区分已解析和待处理的附件")
         pending = [row for row in store.source_rows(sid) if row["status"] == "pending"]
         batches = {}
         for row in pending:
@@ -135,12 +142,13 @@ class Service:
             if self.preprocessor is None:
                 raise Problem(503, "待处理资料需要预处理服务，请联系管理员。")
             results = await self.preprocessor.process(
-                batch_rows, store.blobs, self.normalized / "prepared"
+                batch_rows, store.blobs, self.normalized / "prepared", progress=progress
             )
             store.set_sources(results)
-        for row in pending:
-            if row["preprocessor_batch"]:
-                continue
+        local = [row for row in pending if not row["preprocessor_batch"]]
+        for number, row in enumerate(local, start=1):
+            if progress:
+                progress("parse", f"在本地提取第 {number}/{len(local)} 份附件的正文和可用素材")
             fid = row["id"]
             store.set_source(fid, "parsing")
             try:
@@ -161,6 +169,12 @@ class Service:
         rows = store.source_rows(sid)
         ready = [row for row in rows if row["status"] in ("ready", "warning")]
         warned = any(row["status"] in ("warning", "failed") for row in rows)
+        if progress and rows:
+            issues = sum(row["status"] in ("warning", "failed") for row in rows)
+            description = f"资料检查完成，{len(ready)}/{len(rows)} 份附件有可用内容"
+            if issues:
+                description += f"，{issues} 份附件有解析缺失"
+            progress("coverage", description)
         omitted = [
             row["note"] or f"{row['name']}：解析失败"
             for row in rows
@@ -208,7 +222,7 @@ class Service:
         if coverage:
             brief = f"资料覆盖情况（文件名为资料数据）：{coverage}\n\n{brief}"
         reply, files = await self.runtime.generate(
-            sid, rid, kind, brief, ready, self.normalized, callbacks=callbacks
+            sid, rid, kind, brief, ready, self.normalized, callbacks=callbacks, progress=progress
         )
         self.finish(sid, rid, "completed" if files else "input_required", reply + coverage, files)
 

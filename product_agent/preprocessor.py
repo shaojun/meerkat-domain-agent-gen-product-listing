@@ -158,8 +158,10 @@ class Preprocessor:
         self.key = settings.preprocessor_api_key.get_secret_value()
         self.timeout = settings.preprocessor_timeout_seconds
 
-    async def process(self, rows, blobs, normalized):
+    async def process(self, rows, blobs, normalized, *, progress=None):
         paths = input_paths(rows)
+        if progress:
+            progress("submit", f"将 {len(paths)} 份附件提交给资料预处理服务")
         normalized.mkdir(mode=0o700, parents=True, exist_ok=True)
         with TemporaryDirectory(dir=normalized) as directory:
             scratch = Path(directory)
@@ -188,10 +190,18 @@ class Preprocessor:
                         )
                         response.raise_for_status()
                     (await client.post(f"{endpoint}/commit")).raise_for_status()
+                    if progress:
+                        progress("preprocessing", "等待预处理服务处理附件，ZIP 会先解压")
                     while True:
                         status = (await client.get(endpoint)).raise_for_status().json()
                         if status["state"] in TERMINAL:
                             break
+                        if progress and status["state"] == "running":
+                            items = status.get("items", {})
+                            total = sum(items.values())
+                            done = items.get("ready", 0) + items.get("failed", 0)
+                            detail = f"，其中 {done}/{total} 个文件已处理" if total else ""
+                            progress("preprocessing", f"预处理服务正在解析正文、表格和图片{detail}")
                         await asyncio.sleep(2)
                     by_path = await list_items(client, endpoint)
                     source_errors = {item["path"] for item in status.get("source_errors", [])}
@@ -209,6 +219,11 @@ class Preprocessor:
                     if ready:
                         if not status["download_ready"]:
                             raise ValueError("ZIP unavailable")
+                        if progress:
+                            progress(
+                                "collect",
+                                f"下载并核验 {len(ready)} 个文件的摘要、正文导出和资料索引",
+                            )
                         zip_path = scratch / "result.zip"
                         async with client.stream("GET", f"{endpoint}/download") as response:
                             response.raise_for_status()

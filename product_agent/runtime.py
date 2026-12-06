@@ -275,16 +275,28 @@ class Runtime:
         if files:
             self.sandbox_upload(sid, files)
 
-    async def generate(self, sid, rid, kind, text, rows, normalized, *, callbacks=()):
+    async def generate(
+        self, sid, rid, kind, text, rows, normalized, *, callbacks=(), progress=None
+    ):
         if self.graph is None:
             raise Problem(503, "管理员需配置模型并重启应用后才能生成。")
+        if progress:
+            progress("prepare", "将可用资料和素材放入本次任务的工作区")
         run_dir, assets, index = await asyncio.to_thread(self.stage, sid, rid, rows, normalized)
         skill = {"detail": "product-detail", "training": "staff-training"}.get(kind)
         instructions = f"阅读 {SKILLS}/{skill}/SKILL.md。" if skill else ASSESSMENT_GUIDANCE
         source_guidance = (
             f"{PREPARED_GUIDANCE}\n" if any(row.get("preprocessor_batch") for row in rows) else ""
         )
-        clarification = "重要信息需确认时，先在聊天中提问并且不生成文件。\n" if skill else ""
+        clarification = ""
+        if kind == "detail":
+            clarification = (
+                "有足够事实说明产品主体和基本价值时，先交付详情页草稿。"
+                "省略无法核实或未经授权公开的内容，在聊天中列出影响发布的待确认项。"
+                "只有缺少产品主体或基本价值时，才先提一个具体问题。\n"
+            )
+        elif kind == "training":
+            clarification = "重要信息需确认时，先在聊天中提问并且不生成文件。\n"
         draft = f"{run_dir}/deliverable.md"
         prompt = (
             f"本次任务类型：{KINDS[kind]}。{instructions}\n"
@@ -298,6 +310,11 @@ class Runtime:
             f"{clarification}"
             f"用户本轮要求：\n{text or '按对应技能生成完整交付物。'}"
         )
+        if progress:
+            description = f"读取资料、核对关键事实并撰写{KINDS[kind]}"
+            if skill:
+                description = f"按{KINDS[kind]}技能读取资料、核对事实并撰写内容"
+            progress("write", description)
         async with asyncio.timeout(480):
             result = await self.graph.ainvoke(
                 {"messages": [{"role": "user", "content": prompt}]},
@@ -316,6 +333,9 @@ class Runtime:
         )
         if not raw:
             return reply or "请补充信息后继续。", []
+        if progress:
+            formats = "Word 和 Markdown" if kind == "training" else "HTML 和 Markdown"
+            progress("render", f"检查源稿和引用图片，生成 {formats} 交付文件")
         outputs = await asyncio.to_thread(
             deliver,
             kind,

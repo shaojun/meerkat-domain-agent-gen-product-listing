@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 
 from .feishu_client import FeishuClient, FeishuError, identifier
+from .feishu_progress import FeishuProgress
 from .service import selection
 from .storage import MAX_FILES, Problem
 
@@ -190,6 +191,8 @@ class Feishu:
 
     async def handle(self, payload):
         target = None
+        progress = None
+        delivering = False
         try:
             event = payload["event"]
             header, sender, msg = payload["header"], event["sender"], event["message"]
@@ -227,12 +230,22 @@ class Feishu:
                 target = (chat, root)
             kind = msg["message_type"]
             text, attachments = message_content(kind, json.loads(msg["content"]))
+            resource_message = mid
             if not direct:
                 keys = {mention.get("key") for mention in mentions}
                 text = re.sub(
                     r"@_user_\d+", lambda match: "" if match[0] in keys else match[0], text
                 ).strip()
-            if len(text) > 20000 or not (text or attachments):
+            parent = msg.get("parent_id")
+            lookup_quote = (
+                not direct
+                and mentions
+                and parent
+                and parent != mid
+                and not attachments
+                and text != "/new"
+            )
+            if len(text) > 20000 or not (text or attachments or lookup_quote):
                 raise Problem(422, "请输入 1 到 20000 个字符，或上传资料。")
             if len(attachments) > MAX_FILES:
                 raise Problem(413, f"每条消息最多上传 {MAX_FILES} 份资料。")
@@ -254,25 +267,49 @@ class Feishu:
                     "已开始新会话。请上传新任务的产品资料。旧会话会保留，已提交的旧任务会继续处理。",
                 )
                 return
-            async with self.locks.setdefault(sid, asyncio.Lock()):
+            lock = self.locks.setdefault(sid, asyncio.Lock())
+            progress = FeishuProgress(self.client, target)
+            if lock.locked():
+                progress.update("conversation_queue", "等待本会话的上一项任务结束")
+            async with lock:
+                if lookup_quote:
+                    try:
+                        quoted = await asyncio.to_thread(self.client.quoted_file, parent, chat)
+                    except FeishuError as error:
+                        LOGGER.info("Feishu quoted message lookup unavailable (%s)", error)
+                    else:
+                        if quoted is not None:
+                            _, attachments = message_content("file", quoted)
+                            resource_message = parent
+                if not (text or attachments):
+                    raise Problem(422, "请发送要求，或回复有权读取的文件并 @ 我。")
                 LOGGER.info(
                     "Feishu %s message accepted (%s, %d attachments)",
                     chat_type,
                     kind,
                     len(attachments),
                 )
-                if not await receipt:
-                    await self.send(
-                        *target,
-                        "已收到资料，正在下载和解析。" if attachments else "已收到，正在处理。",
-                    )
+                entries = []
                 if attachments:
-                    entries = []
+                    step = "下载并核对" if resource_message != mid else "下载并保存"
+                    progress.update("download", f"从飞书{step} {len(attachments)} 份附件")
                     for key, name, resource_type in attachments:
-                        raw = await asyncio.to_thread(self.client.download, mid, key, resource_type)
+                        raw = await asyncio.to_thread(
+                            self.client.download, resource_message, key, resource_type
+                        )
                         if resource_type == "image" and raw.startswith(b"\xff\xd8"):
                             name = "飞书图片.jpg"
                         entries.append((name, raw))
+                    if resource_message != mid:
+                        entries = [
+                            (name, raw)
+                            for name, raw in entries
+                            if not any(
+                                row["name"] == name
+                                and (store.blobs / row["id"]).read_bytes() == raw
+                                for row in store.source_rows(sid)
+                            )
+                        ]
                     store.add_sources(
                         owner, entries, sid, preprocess=self.service.preprocessor is not None
                     )
@@ -283,15 +320,28 @@ class Feishu:
                     sid,
                     text,
                     kind=output,
-                    input_only=bool(attachments) and output is None,
+                    input_only=bool(entries) and output is None,
                     callbacks=(usage,),
+                    progress=progress.update,
                 )
                 result = await self.service.wait(rid)
                 reply = result["reply"] + usage_footer(
                     usage.usage_metadata, self.service.runtime.price_deepseek
                 )
+                outputs = store.outputs(rid)
+                if not outputs:
+                    failed = result["state"] == "failed"
+                    if not direct and result["state"] == "input_required":
+                        reply += "\n\n请在当前话题的回复框中 @ 我，再发送你的选择或补充要求。"
+                    await progress.finish(
+                        "处理失败" if failed else "等待你的选择或补充资料", failed=failed
+                    )
+                    await self.send(*target, reply)
+                    return
+                delivering = True
+                progress.update("delivery", f"向当前会话发送 {len(outputs)} 份成品文件")
                 await self.send(*target, reply)
-                for item in store.outputs(rid):
+                for item in outputs:
                     key = await asyncio.to_thread(
                         self.client.upload, item["name"], (store.blobs / item["id"]).read_bytes()
                     )
@@ -299,15 +349,20 @@ class Feishu:
                     await asyncio.to_thread(
                         self.client.send, *target, "file", {"file_key": key}, uuid=uuid
                     )
+                await progress.finish(f"已发送 {len(outputs)} 份成品")
         except Exception as error:
             code = str(error) if isinstance(error, FeishuError) else type(error).__name__
             LOGGER.warning("Feishu turn failed (%s)", code)
+            if progress:
+                await progress.finish("成品发送失败" if delivering else "处理失败", failed=True)
             if target:
                 try:
                     await self.send(
                         *target,
                         error.message
                         if isinstance(error, Problem)
+                        else "成品已生成，但部分或全部文件未能发送到飞书。"
+                        if delivering
                         else "处理未完成，请重发资料或要求。",
                     )
                 except Exception as send_error:
@@ -317,6 +372,10 @@ class Feishu:
                         else type(send_error).__name__
                     )
                     LOGGER.warning("Feishu error delivery failed (%s)", code)
+        finally:
+            if progress and not progress.task.done():
+                progress.task.cancel()
+                await asyncio.gather(progress.task, return_exceptions=True)
 
     async def acknowledge(self, mid):
         try:
