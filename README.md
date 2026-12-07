@@ -43,6 +43,8 @@ uv run product-agent serve
 | `PUT /api/customizations/mcp` | JSON `{"text":"<MCP TOML>"}` |
 | `PUT /api/customizations/model` | JSON `{"model":"openai:deepseek-flash","base_url":null,"api_key":"<key>"}`，API key 仅写入 |
 | `PUT /api/customizations/skills/{name}` | multipart `file` 字段上传技能 ZIP |
+| `GET /api/customizations/skills/{name}/text` | 读取现有 `SKILL.md` 的 `text` 和 `revision` |
+| `PUT /api/customizations/skills/{name}/text` | 提交 `{text, revision}`，只更新 `SKILL.md`。版本冲突返回 HTTP 409 |
 | `DELETE /api/customizations/prompt` 或 `DELETE /api/customizations/mcp` | 清空指令或 MCP 配置 |
 | `DELETE /api/customizations/skills/{name}` | 删除自定义技能 |
 

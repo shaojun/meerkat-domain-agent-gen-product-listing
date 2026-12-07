@@ -10,8 +10,9 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 
 from product_agent.a2a import ATTACHMENT_KEY
 from product_agent.app import create_app
-from product_agent.config import Settings
+from product_agent.config import Assets, Settings
 from product_agent.render import deliver
+from product_agent.runtime import Runtime
 from product_agent.storage import Storage
 from sandbox.parse_document import convert
 
@@ -345,10 +346,12 @@ def test_shared_customizations_contract(tmp_path):
                 for path in (prefix, alias):
                     assert (await client.get(path)).status_code == 401
                     assert (await client.delete(path + "/prompt")).status_code == 401
+                assert (await client.get(prefix + "/skills/qa/text")).status_code == 401
                 await client_login(client, "employee")
                 for path in (prefix, alias):
                     assert (await client.get(path)).status_code == 403
                     assert (await client.delete(path + "/prompt")).status_code == 403
+                assert (await client.get(prefix + "/skills/qa/text")).status_code == 403
                 await client_login(client, "admin")
                 for path in (prefix, alias):
                     cross_site = await client.delete(
@@ -378,15 +381,32 @@ def test_shared_customizations_contract(tmp_path):
                 bundle = io.BytesIO()
                 with zipfile.ZipFile(bundle, "w") as archive:
                     archive.writestr("SKILL.md", "---\nname: qa\ndescription: QA fixture\n---\n")
+                    archive.writestr("scripts/check.py", "print('fixture')")
                 skill = "/skills/qa"
                 assert (
                     await client.put(prefix + skill, files={"file": ("qa.zip", bundle.getvalue())})
                 ).json() == changed
+                skill_text = prefix + skill + "/text"
+                draft = (await client.get(skill_text)).json()
+                assert (
+                    await client.put(skill_text, json={**draft, "text": "Invalid"})
+                ).status_code == 422
+                assert (await client.get(skill_text)).json() == draft
+                revised = draft["text"].replace("QA fixture", "Edited skill") + "新正文\n"
+                assert (
+                    await client.put(skill_text, json={**draft, "text": revised})
+                ).json() == changed
+                assert (await client.put(skill_text, json=draft)).status_code == 409
+                assert (await client.get(skill_text)).json()["text"] == revised
+                runtime_settings = Settings(data_dir=tmp_path)
+                runtime = Runtime(runtime_settings, Assets(runtime_settings), None)
+                assert dict(runtime.skills)["qa/SKILL.md"] == revised.encode()
+                assert dict(runtime.skills)["qa/scripts/check.py"] == b"print('fixture')"
                 saved = (await client.get(alias)).json()
                 assert saved == (await client.get(prefix)).json()
                 assert saved["prompt"] == "# Shared prompt" and saved["mcp"] == mcp
                 assert saved["model"] == {"model": "openai:qa", "base_url": None}
-                assert {"name": "qa", "description": "QA fixture", "editable": True} in saved[
+                assert {"name": "qa", "description": "Edited skill", "editable": True} in saved[
                     "skills"
                 ]
                 assert saved["restart_required"]

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Literal
@@ -42,6 +43,7 @@ from .skill_upload import (
     MAX_SKILL_BYTES,
     SKILL_NAME,
     extract_skill,
+    read_skill_text,
     skill_description,
     validate_skill,
 )
@@ -90,6 +92,15 @@ class Text(BaseModel):
 
 class CustomizationText(Text):
     model_config = ConfigDict(extra="forbid")
+
+
+class SkillTextUpdate(CustomizationText):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class SkillText(BaseModel):
+    text: str
+    revision: str
 
 
 class CustomizationStatus(BaseModel):
@@ -633,6 +644,47 @@ def create_app(settings=None, *, runtime_factory=Runtime):
         if len(name) > 64 or not SKILL_NAME.fullmatch(name):
             raise Problem(422, "技能名称仅支持小写字母、数字和连字符")
         return assets.skills / name
+
+    def read_skill_manifest(name: str) -> tuple[Path, SkillText]:
+        directory = skill_path(name)
+        manifest = directory / "SKILL.md"
+        if directory.is_symlink() or manifest.is_symlink():
+            raise Problem(409, "链接的 Skill 不能编辑")
+        if not manifest.is_file():
+            raise Problem(404, "技能不存在")
+        try:
+            text = read_skill_text(manifest)
+        except UnicodeError as error:
+            raise Problem(422, "SKILL.md 必须使用 UTF-8 编码") from error
+        except ValueError as error:
+            raise Problem(422, str(error)) from error
+        return manifest, SkillText(text=text, revision=sha256(text.encode("utf-8")).hexdigest())
+
+    @customizations.get("/skills/{name}/text", operation_id="readSkillText")
+    async def get_skill_text(name: str) -> SkillText:
+        async with assets_lock:
+            return read_skill_manifest(name)[1]
+
+    @customizations.put(
+        "/skills/{name}/text", operation_id="setSkillText", response_model=CustomizationStatus
+    )
+    async def set_skill_text(name: str, body: SkillTextUpdate):
+        async with assets_lock:
+            manifest, current = read_skill_manifest(name)
+            if current.revision != body.revision:
+                raise Problem(409, "Skill 已被修改，请重新读取后再保存")
+            try:
+                validate_skill(body.text, name)
+                content = body.text.encode("utf-8")
+            except ValueError as error:
+                raise Problem(422, str(error)) from error
+            if body.text != current.text:
+                atomic_write(manifest, content)
+                return customization_changed()
+            return {
+                "restart_required": app.state.customizations_changed
+                or assets.revision() != app.state.active_revision
+            }
 
     @app.get("/api/admin/skills/{name}")
     async def get_skill(name: str, _=Depends(admin)):
